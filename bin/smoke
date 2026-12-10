@@ -1,0 +1,202 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Live smoke test: a real Falcon process, a real WebSocket tunnel and real HTTP
+# requests on the wire.
+#
+#   bin/smoke                         boots its own server on a free port
+#   bin/smoke URL USERNAME TOKEN      checks a server that is already running,
+#                                     e.g. the Docker image on a published port
+#
+# What this catches that `rake test` cannot, because the unit tests call the
+# Rack app directly and never touch a socket:
+#   - a repeated response header (Set-Cookie) really leaves as separate lines
+#   - a plain request to /ws gets a 426 from the running server
+#   - the message size cap is enforced on a real connection, before auth and
+#     after, and compression is off so the cap counts real bytes
+#   - a client that disconnects mid-request fails that request at once
+#   - Host alone picks the tunnel when the request arrives over HTTP
+#
+# The size-limit checks need a server started with small limits, so they only
+# run in the self-booting mode.
+
+require "bundler/setup"
+require "async"
+require "async/http/endpoint"
+require "async/websocket/client"
+require "base64"
+require "json"
+require "net/http"
+require "socket"
+require "stringio"
+require "tempfile"
+require "yaml"
+
+ROOT = File.expand_path("..", __dir__)
+OTHER_USER = "m4q9zt2rv8nb"
+
+external = ARGV.length == 3
+if external
+  base = URI(ARGV[0])
+  username, token = ARGV[1], ARGV[2]
+else
+  abort "usage: bin/smoke [URL USERNAME TOKEN]" unless ARGV.empty?
+
+  port = TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
+  base = URI("http://127.0.0.1:#{port}")
+  username = "k7x2pq9wz3ma"
+  token = "smoke-#{rand(36**12).to_s(36)}"
+  users = Tempfile.create([ "smoke-users", ".yml" ])
+  users.write({ "users" => { username => token } }.to_yaml)
+  users.flush
+  env = { "S2M_USERS" => nil, "S2M_USERS_PATH" => users.path, "S2M_MAX_BODY" => "20000", "S2M_MAX_MESSAGE" => "100000" }
+  server = Process.spawn(env, "bundle", "exec", "falcon", "serve", "--bind", base.to_s, "--count", "1",
+    chdir: ROOT, out: File::NULL, err: File::NULL)
+  at_exit do
+    Process.kill("TERM", server)
+    Process.wait(server)
+  rescue Errno::ESRCH, Errno::ECHILD
+    nil
+  end
+  100.times do
+    TCPSocket.new("127.0.0.1", port).close
+    break
+  rescue Errno::ECONNREFUSED
+    sleep 0.1
+  end
+end
+
+HOST = "#{username}.socket2me.dev".freeze
+WS = Async::HTTP::Endpoint.parse("#{base.scheme == "https" ? "wss" : "ws"}://#{base.host}:#{base.port}/ws",
+  alpn_protocols: [ "http/1.1" ])
+
+# The scripted client's answer to each request, chosen by path.
+def reply_for(request)
+  headers = { "Content-Type" => "text/plain" }
+  body = "hello"
+  case request["path"]
+  when "/cookies" then headers = { "Set-Cookie" => [ "a=1; Path=/", "b=2; Path=/" ] }
+  when "/length"  then headers = { "Content-Length" => "999", "Transfer-Encoding" => "chunked" }
+  when "/crlf"    then headers = { "X-Test" => "a\r\nInjected: yes" }
+  when "/status"  then return { status: 99_999 }
+  when "/huge"    then body = "x" * 300_000
+  when "/vanish"  then return nil
+  end
+  { status: 200, headers: headers, body_b64: Base64.strict_encode64(body) }
+end
+
+# Connects a tunnel in its own thread and answers requests until the server
+# hangs up or a reply of nil says to walk away mid-request.
+def start_tunnel(username, token)
+  Thread.new do
+    Async do
+      Async::WebSocket::Client.connect(WS) do |connection|
+        connection.write(JSON.dump(type: "ready", username: username, token: token))
+        connection.flush
+        connection.read
+        while (message = connection.read)
+          request = JSON.parse(message)
+          next unless request["type"] == "request"
+
+          reply = reply_for(request) or break
+          connection.write(JSON.dump({ type: "response", id: request["id"] }.merge(reply)))
+          connection.flush
+        end
+      end
+    rescue StandardError
+      nil # the server closing the connection is the expected end for some checks
+    end
+  end
+end
+
+def call(base, path, method: "GET", host: HOST, headers: {}, body: nil)
+  request = Net::HTTP.const_get(method.capitalize).new(path)
+  request["Host"] = host
+  headers.each { |name, value| request[name] = value }
+  request.body_stream = StringIO.new(body) if body
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  response = Net::HTTP.start(base.host, base.port, use_ssl: base.scheme == "https", read_timeout: 45) do |http|
+    http.request(request)
+  end
+  [ response, Process.clock_gettime(Process::CLOCK_MONOTONIC) - started ]
+end
+
+# Waits until the tunnel is registered, so a check never races the connect.
+def connect(base, username, token)
+  start_tunnel(username, token)
+  50.times do
+    return if call(base, "/ready").first.code != "503"
+
+    sleep 0.1
+  end
+  abort "tunnel never became ready — wrong username or token?"
+end
+
+failures = 0
+check = lambda do |name, passed, detail = nil|
+  failures += 1 unless passed
+  puts "#{passed ? "ok  " : "FAIL"}  #{name}#{"  (#{detail})" unless passed || detail.nil?}"
+end
+
+connect(base, username, token)
+
+res, = call(base, "/up", host: "anything")
+check.call("/up answers without a user host", res.code == "200" && res.body == "ok", res.code)
+
+res, = call(base, "/ws")
+check.call("plain request to /ws is 426", res.code == "426", res.code)
+
+res, = call(base, "/hello")
+check.call("request is relayed and answered", res.code == "200" && res.body == "hello", res.code)
+
+res, = call(base, "/cookies")
+check.call("two Set-Cookie headers stay two lines", res.get_fields("set-cookie") == [ "a=1; Path=/", "b=2; Path=/" ],
+  res.get_fields("set-cookie").inspect)
+
+res, = call(base, "/length")
+check.call("client cannot set Content-Length", res.code == "200" && res["content-length"] == "5" && res.body == "hello",
+  res["content-length"].inspect)
+
+res, = call(base, "/crlf")
+check.call("header with a line break is a clean 502", res.code == "502" && res["injected"].nil?, res.code)
+
+res, = call(base, "/status")
+check.call("out-of-range status is 502", res.code == "502", res.code)
+
+# Host names a user who is not connected; the headers name the one who is.
+spoof = { "X-Forwarded-Host" => HOST, "Forwarded" => "host=#{HOST}", "X-S2M-Username" => username }
+res, = call(base, "/hello", host: "#{OTHER_USER}.socket2me.dev", headers: spoof)
+check.call("headers cannot choose the tunnel", res.code == "503", res.code)
+
+unless external
+  res, = call(base, "/upload", method: "POST", headers: { "Transfer-Encoding" => "chunked" }, body: "x" * 50_000)
+  check.call("oversized body without Content-Length is 413", res.code == "413", res.code)
+
+  res, took = call(base, "/huge")
+  check.call("oversized client message drops the client and fails the request at once",
+    res.code == "502" && took < 5, "#{res.code} in #{took.round(1)}s")
+  connect(base, username, token)
+
+  outcome =
+    begin
+      Sync do
+        Async::WebSocket::Client.connect(WS) do |connection|
+          connection.write(JSON.dump(type: "ready", username: "x" * 100_000, token: "y"))
+          connection.flush
+          connection.read
+        end
+      end
+    rescue StandardError => e
+      e
+    end
+  check.call("oversized message before auth is refused", outcome.nil? || outcome.is_a?(StandardError), outcome.inspect)
+  res, = call(base, "/hello")
+  check.call("server still serves after the refused message", res.code == "200", res.code)
+end
+
+res, took = call(base, "/vanish")
+check.call("client disconnecting mid-request fails it at once", res.code == "502" && took < 5,
+  "#{res.code} in #{took.round(1)}s")
+
+puts failures.zero? ? "\nall checks passed" : "\n#{failures} check(s) FAILED"
+exit(failures.zero? ? 0 : 1)

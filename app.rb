@@ -85,6 +85,9 @@ module Socket2Me
       # healthcheck never sees a 200, and the deploy fails.
       Auth.users
       Auth.verify_roster!(Roster.names) if Auth.from_env?
+
+      # Build the logger now, so an invalid S2M_LOG_LEVEL also stops the boot.
+      logger
     end
 
     def call(env)
@@ -112,6 +115,9 @@ module Socket2Me
       # last ones before a crash or a kill are lost.
       log_device.sync = true
       @logger = Logger.new(log_device)
+      # info by default: at debug every message from every client is logged,
+      # including a ping from each one every 15 seconds.
+      @logger.level = ENV.fetch("S2M_LOG_LEVEL", "info")
       @logger.progname = "socket2me"
       @logger.formatter = proc do |severity, datetime, progname, msg|
         "[#{datetime.iso8601}][#{progname}][#{severity}] #{printable(msg)}\n"

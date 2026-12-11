@@ -308,6 +308,17 @@ class AppTest < Minitest::Test
     assert_includes line, "\\x0A"
   end
 
+  def test_logs_at_info_unless_told_otherwise
+    assert_equal Logger::INFO, @app.send(:logger).level
+  end
+
+  def test_invalid_log_level_stops_the_boot
+    ENV["S2M_LOG_LEVEL"] = "chatty"
+    assert_raises(ArgumentError) { Socket2Me::App.new }
+  ensure
+    ENV.delete("S2M_LOG_LEVEL")
+  end
+
   def test_log_lines_are_bounded
     assert_operator @app.send(:printable, "x" * 100_000).length, :<, 1100
   end

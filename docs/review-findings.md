@@ -12,11 +12,16 @@ server together with a local app and a decoy listener).
 
 ### Before the first deploy
 
-- [ ] **Build the image.** The Dockerfile has still never been built: on the day of the
-  fixes the Docker daemon could not pull from Docker Hub (the pull of `docker/dockerfile:1`
-  hung, though the host could reach the registry). Once it builds, run
-  `bin/smoke URL USERNAME TOKEN` against the container and list what is inside it (no
-  `/.kamal`, `config/deploy.yml`, `config/server.yml`, `test/`, `docs/`).
+- [x] **Build the image.** Built for amd64 and run locally under a 256MB memory cap
+  (2026-12-10). `bin/smoke` passes against the container, including the size limits. It runs
+  as uid 1000, binds port 80, loads jemalloc, and contains no deploy files, tests or tokens.
+  A token set that does not match the roster, or no tokens at all, never answers `/up`.
+  `docker stop` with a client connected exits cleanly in about a second.
+- [x] **Pre-auth flood.** 1,200 unauthenticated connections each sending a 20MB first message
+  were all refused at the frame header. Memory rose and levelled off; counting live objects in
+  the server showed no growth per connection, so this is the allocator keeping pages, not a
+  leak. Measured on a native arm64 build, because the amd64 image runs under emulation on the
+  Mac and inflates memory figures.
 - [ ] **Ruby versions disagree.** `.ruby-version` and the Dockerfile say 4.0.6; `mise.toml`
   says 4.0.7. Pick one.
 - [ ] **Full bug and security review** of the result, as agreed, before merging and deploying.
@@ -24,7 +29,8 @@ server together with a local app and a decoy listener).
   - what a compromised socket2me container could reach on the shared host;
   - how Falcon and kamal-proxy each treat a request with two `Host` headers;
   - an authenticated client can still make the server hold up to `S2M_MAX_MESSAGE` (32MB) per
-    message, and there is no cap on the number of connections or on memory for the container.
+    message, and there is no cap on the number of connections or on memory for the container
+    (`deploy.yml` sets no memory limit, and the host is shared).
 
 ### At deploy time
 
@@ -67,6 +73,8 @@ Behaviour
 - [x] Tokens were loaded on first login, so bad config surfaced as a failed auth. Now loaded
   at boot.
 - [x] Log output was buffered when stdout is a pipe, as it is under Docker.
+- [x] Logging defaulted to `debug`, which records every message from every client. Now
+  `info`, with `S2M_LOG_LEVEL` to change it.
 
 Cleanup
 - [x] Removed both `Mutex`es; the single-thread invariant is stated on `Socket2Me::App`.

@@ -21,6 +21,11 @@
 /.kamal
 
 # Not needed at runtime
+/.rubocop.yml
+/.ruby-lsp
+/mise.toml
+/bin/kamal
+/bin/check-roster
 /test
 /docs
 /Rakefile

@@ -137,6 +137,7 @@ working on the host:
 - `bin/kamal logs` tails the app. `bin/kamal shell` opens a shell in the container.
 - `/up` and `/ws` are answered by the server itself on every subdomain and are never forwarded
   to a tunnel.
+- Logging is at `info`; set `S2M_LOG_LEVEL=debug` to see every message from every client.
 - Limits, all overridable with environment variables: request body `S2M_MAX_BODY` (10MB, and
   kamal-proxy’s `max_request_body` in `deploy.yml` should match), message from a client
   `S2M_MAX_MESSAGE` (32MB, which allows a response body of roughly 24MB), time to authenticate

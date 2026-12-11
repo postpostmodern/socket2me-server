@@ -7,6 +7,9 @@
 #   bin/smoke                         boots its own server on a free port
 #   bin/smoke URL USERNAME TOKEN      checks a server that is already running,
 #                                     e.g. the Docker image on a published port
+#   SMOKE_LIMITS=1 bin/smoke URL ...  also runs the size-limit checks; the server
+#                                     must have been started with
+#                                     S2M_MAX_BODY=20000 S2M_MAX_MESSAGE=100000
 #
 # What this catches that `rake test` cannot, because the unit tests call the
 # Rack app directly and never touch a socket:
@@ -17,8 +20,8 @@
 #   - a client that disconnects mid-request fails that request at once
 #   - Host alone picks the tunnel when the request arrives over HTTP
 #
-# The size-limit checks need a server started with small limits, so they only
-# run in the self-booting mode.
+# The size-limit checks need a server started with small limits, so by default
+# they only run in the self-booting mode.
 
 require "bundler/setup"
 require "async"
@@ -168,7 +171,7 @@ spoof = { "X-Forwarded-Host" => HOST, "Forwarded" => "host=#{HOST}", "X-S2M-User
 res, = call(base, "/hello", host: "#{OTHER_USER}.socket2me.dev", headers: spoof)
 check.call("headers cannot choose the tunnel", res.code == "503", res.code)
 
-unless external
+if !external || ENV["SMOKE_LIMITS"]
   res, = call(base, "/upload", method: "POST", headers: { "Transfer-Encoding" => "chunked" }, body: "x" * 50_000)
   check.call("oversized body without Content-Length is 413", res.code == "413", res.code)
 

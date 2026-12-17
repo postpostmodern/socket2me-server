@@ -4,7 +4,6 @@ source "https://rubygems.org"
 
 gem "async", "~> 2.37"
 gem "async-websocket"
-gem "base64"
 gem "falcon"
 gem "logger", "~> 1.7"
 gem "rack"
@@ -14,6 +13,9 @@ group :development do
   # runtime dependency, so it stays out of the production image. Also supplies
   # dotenv, which config/deploy.yml and bin/check-roster use to read .kamal/env.
   gem "kamal", require: false
+  # Checks Gemfile.lock against published security advisories:
+  #   bundle exec bundler-audit check --update
+  gem "bundler-audit", require: false
 end
 
 group :test do

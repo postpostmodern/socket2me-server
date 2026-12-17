@@ -1,0 +1,50 @@
+# Runs on every pull request, Dependabot's included, so that an update to Ruby
+# or to a gem is tested before anyone is asked to merge it.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Once a week even when nothing has changed: advisories are published against
+  # versions already in use.
+  schedule:
+    - cron: "17 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Unit tests
+        run: bundle exec rake test
+      - name: A real server and tunnel over real sockets
+        run: bin/smoke
+      - name: Known vulnerabilities in the gems
+        run: bundle exec bundler-audit check --update
+
+  image:
+    name: Production image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      # Builds the image from the Dockerfile (so with the Ruby it names), starts
+      # it with the restrictions in config/deploy.yml and runs bin/smoke against it.
+      - name: Build the image and check it under production restrictions
+        run: bin/smoke-image

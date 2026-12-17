@@ -2,17 +2,19 @@
 
 require "rack"
 require "json"
+require "ipaddr"
 require "async"
-require "async/queue"
 require "async/websocket"
 require "async/websocket/adapters/rack"
+require "protocol/http/headers"
 require "securerandom"
-require "base64"
 require "logger"
 
 require_relative "./lib/connection_registry"
 require_relative "./lib/request_broker"
 require_relative "./lib/limited_framer"
+require_relative "./lib/tunnel"
+require_relative "./lib/wire"
 require_relative "./lib/middleware/auth"
 require_relative "./lib/roster"
 
@@ -22,14 +24,14 @@ module Socket2Me
   # requests are waiting for an answer (the broker).
   #
   # Concurrency: this must run as ONE process with ONE reactor thread —
-  # `falcon serve --count 1`, never `--threaded` or `--hybrid`. The registry and
-  # broker are plain hashes with no locks. That is sound only while every
-  # request and every tunnel runs as a fiber on the same thread, because one
-  # fiber gives way to another only when it waits (on I/O, a timer, a promise or
-  # a queue) and nothing here waits part-way through changing those hashes. A
-  # second thread removes that guarantee, and a second process would have its
-  # own registry with no idea who is connected to the first. The launch command
-  # is the Dockerfile's CMD.
+  # `falcon serve --count 1`, never `--threaded` or `--hybrid`. The registry,
+  # the broker and each tunnel's counters are plain objects with no locks. That
+  # is sound only while every request and every tunnel runs as a fiber on the
+  # same thread, because one fiber gives way to another only when it waits (on
+  # I/O, a timer, a promise or a queue) and nothing here waits part-way through
+  # changing them. A second thread removes that guarantee, and a second process
+  # would have its own registry with no idea who is connected to the first. The
+  # launch command is the Dockerfile's CMD.
   class App
     # Answered before any routing. kamal-proxy's healthcheck arrives without a
     # user subdomain in Host and would otherwise fall through to a 503. /up is
@@ -45,9 +47,13 @@ module Socket2Me
     # proxy's response_timeout in config/deploy.yml must stay above this.
     RESPONSE_TIMEOUT = 30
 
-    # The largest message accepted from a peer that has not authenticated yet.
+    # The largest message accepted from a peer that has not logged in yet.
     # A `ready` message is well under this.
     PRE_AUTH_MESSAGE_BYTES = 4096
+
+    # The largest request envelope (method, path and headers as JSON) the
+    # server will send to a client. The client refuses anything bigger.
+    REQUEST_ENVELOPE_BYTES = 256 * 1024
 
     # Response headers a tunnel client may not set. The hop-by-hop ones describe
     # the client's connection to the local app, not ours to the caller, and the
@@ -58,6 +64,7 @@ module Socket2Me
       keep-alive
       proxy-authenticate
       proxy-authorization
+      public
       te
       trailer
       transfer-encoding
@@ -65,18 +72,34 @@ module Socket2Me
     ].freeze
 
     HEADER_NAME = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
-    CONTROL_CHARACTER = /[\x00-\x1f\x7f]/
+    CONTROL_BYTE = /[\x00-\x1f\x7f]/n
+    # Characters that must not reach a log line or a terminal as they are:
+    # ASCII and C1 controls, line and paragraph separators, and the Unicode
+    # direction overrides.
+    UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f  ‪-‮⁦-⁩]/
 
     def initialize
       @registry = ConnectionRegistry.new
       @broker = RequestBroker.new
       @max_body_bytes = Integer(ENV.fetch("S2M_MAX_BODY", 10 * 1024 * 1024))
-      # The largest message accepted from an authenticated client. A response
-      # travels as base64 inside JSON, so this allows a body of roughly 24MB.
-      @max_message_bytes = Integer(ENV.fetch("S2M_MAX_MESSAGE", 32 * 1024 * 1024))
+      @tunnel_limits = Tunnel::Limits.new(
+        # The JSON part of a message from a client: a status and headers.
+        envelope_bytes: Integer(ENV.fetch("S2M_MAX_ENVELOPE", 64 * 1024)),
+        # The body of a response from a client.
+        body_bytes: Integer(ENV.fetch("S2M_MAX_RESPONSE", 25 * 1024 * 1024)),
+        # How much one client may have outstanding before callers get a 503.
+        in_flight: Integer(ENV.fetch("S2M_MAX_IN_FLIGHT", 32)),
+        in_flight_bytes: Integer(ENV.fetch("S2M_MAX_IN_FLIGHT_BYTES", 32 * 1024 * 1024))
+      )
       # How long an upgraded socket has to send a valid `ready`/auth message
       # before we drop it. Bounds slowloris-style pre-auth connection holding.
-      @auth_timeout = Integer(ENV.fetch("S2M_AUTH_TIMEOUT", 10))
+      @auth_timeout = Float(ENV.fetch("S2M_AUTH_TIMEOUT", 10))
+      # The server pings each client this often, and drops one that has
+      # answered nothing for the liveness period. A client that has stopped
+      # reading (a laptop asleep, a stalled link) cannot answer a ping, and this
+      # is how the server finds out.
+      @ping_seconds = Float(ENV.fetch("S2M_PING_SECONDS", 15))
+      @liveness_seconds = Float(ENV.fetch("S2M_LIVENESS_SECONDS", 45))
 
       # Load the tokens now, so a missing or empty config stops the boot rather
       # than failing the first login. When they come from S2M_USERS (a Kamal
@@ -97,6 +120,10 @@ module Socket2Me
       return handle_websocket(env) if req.path_info == WEBSOCKET_PATH
 
       handle_http_ingress(req)
+    rescue StandardError => e
+      # Whatever went wrong, the caller learns nothing about it.
+      logger.error "request failed: #{e.class}: #{e.message}"
+      json_error(500, "Internal error")
     end
 
     private
@@ -125,14 +152,14 @@ module Socket2Me
       @logger
     end
 
-    # Every log line passes through here. Usernames, message types and parser
-    # errors all carry text chosen by whoever is on the other end of the socket,
-    # so control characters are escaped (a newline would otherwise start a
-    # forged log entry) and the line is kept to a sane length.
+    # Every log line passes through here. Usernames and error messages can carry
+    # text chosen by whoever is on the other end of the socket, so anything that
+    # could start a new line or steer a terminal is escaped, and the line is
+    # kept to a sane length.
     def printable(message)
-      text = message.to_s.scrub("?")
+      text = message.to_s.dup.force_encoding(Encoding::UTF_8).scrub("?")
       text = "#{text[0, 1000]}…" if text.length > 1000
-      text.gsub(CONTROL_CHARACTER) { |char| format("\\x%02X", char.ord) }
+      text.gsub(UNPRINTABLE) { |char| format("\\u{%04X}", char.ord) }
     end
 
     # --- tunnel side: a client's WebSocket -----------------------------------
@@ -141,8 +168,8 @@ module Socket2Me
       # `open` returns nil when the request is not a WebSocket upgrade.
       #
       # `extensions: nil` turns off permessage-deflate. With compression on, the
-      # size cap would count compressed bytes, and a few kilobytes on the wire
-      # can inflate to megabytes in memory. Uncompressed, the cap means what it
+      # size caps would count compressed bytes, and a few kilobytes on the wire
+      # can inflate to megabytes in memory. Uncompressed, a cap means what it
       # says. The cost is bandwidth between client and server.
       options = { handler: method(:limited_connection), extensions: nil }
       response = Async::WebSocket::Adapters::Rack.open(env, **options) do |connection|
@@ -152,56 +179,54 @@ module Socket2Me
       response || json_error(426, "upgrade required")
     end
 
-    # Builds the connection with a cap on incoming message size, starting at the
-    # small pre-auth limit. See LimitedFramer.
+    # Builds the connection with LimitedFramer in front of it, in its strict
+    # pre-login mode.
     def limited_connection(framer, protocol, extensions)
-      Async::WebSocket::Connection.call(LimitedFramer.new(framer, PRE_AUTH_MESSAGE_BYTES), protocol, extensions)
+      limited = LimitedFramer.new(framer, PRE_AUTH_MESSAGE_BYTES, strict: true)
+      Async::WebSocket::Connection.call(limited, protocol, extensions)
     end
 
     # Runs for the whole life of one tunnel, in the fiber Falcon gave this
     # request. Returning from here hangs up.
     def serve_client(connection)
-      username = nil
-      conn_info = nil
-      writer = nil
-
-      logger.info "websocket upgraded"
+      tunnel = nil
       username = authenticate(connection)
       return unless username
 
-      connection.framer.limit = @max_message_bytes
+      connection.framer.strict = false
+      tunnel = Tunnel.new(connection, username: username, limits: @tunnel_limits)
+      tunnel.start(Async::Task.current)
 
-      # A single writer fiber owns every write to this connection from here on.
-      # Inbound requests and pong replies only enqueue, so messages go out whole
-      # and in the order they were queued, without depending on how the
-      # WebSocket library handles several fibers writing at once.
-      outbound = Async::Queue.new
-      writer = Async::Task.current.async do
-        while (data = outbound.dequeue)
-          connection.write(data)
-          connection.flush
-        end
-      end
-
-      # Nothing waits between these two lines, so no request can be queued ahead
-      # of `ready`.
-      conn_info = { connection: connection, outbound: outbound }
-      @registry.register(username, conn_info)
-      outbound.enqueue(JSON.dump(type: "ready", ok: true))
+      # Nothing waits between registering and queueing `ready`, so no request
+      # can be queued ahead of it.
+      replaced = @registry.register(username, tunnel)
+      tunnel.send_message(JSON.dump(type: "ready", ok: true, protocol: Wire::VERSION))
       logger.info "user=#{username} registered and ready"
+      # One tunnel per user. The older one is told why and dropped, rather than
+      # left open and silently receiving nothing.
+      replaced&.hang_up("replaced by a newer connection for this user")
 
-      receive_messages(connection, conn_info)
+      watch(tunnel)
+      receive_messages(tunnel)
+    rescue Tunnel::Violation, Protocol::WebSocket::ProtocolError => e
+      logger.warn "dropping client user=#{username.inspect}: #{e.message}"
+    rescue Async::TimeoutError
+      logger.warn "dropping a client that did not log in within #{@auth_timeout}s"
+    rescue JSON::ParserError
+      # The parser's message quotes what it was given, which can be part of a
+      # token or a body. The class is enough.
+      logger.warn "dropping client user=#{username.inspect}: message is not valid JSON"
     rescue StandardError => e
       logger.error "websocket error: #{e.class}: #{e.message}"
     ensure
-      if conn_info
+      if tunnel
         # Deregister first so new requests get a 503 instead of joining a queue
         # nobody will drain, then fail the ones already waiting on this client.
-        @registry.deregister(username, conn_info)
-        abandoned = @broker.abandon(conn_info)
+        @registry.deregister(username, tunnel)
+        abandoned = @broker.abandon(tunnel)
         logger.warn "user=#{username} disconnected with #{abandoned} request(s) in flight" if abandoned.positive?
+        tunnel.stop
       end
-      writer&.stop
       logger.info "websocket closed for user=#{username.inspect}"
     end
 
@@ -209,16 +234,23 @@ module Socket2Me
     # unauthenticated peer cannot hold the socket open. Returns the username, or
     # nil after telling the client why not.
     #
-    # The replies here are written directly. The client is not registered yet, so
-    # this fiber is the only one that can reach the connection.
+    # Until this returns a username the framer is in strict mode: it accepts one
+    # small, whole text frame and nothing else. The replies here are written
+    # directly, because the client is not registered yet and this fiber is the
+    # only one that can reach the connection.
     def authenticate(connection)
-      raw = Async::Task.current.with_timeout(@auth_timeout) { connection.read }
-      return nil unless raw
+      message = Async::Task.current.with_timeout(@auth_timeout) { connection.read }
+      return nil unless message
 
-      ready = JSON.parse(raw)
+      ready = message.is_a?(Protocol::WebSocket::TextMessage) ? JSON.parse(message.buffer) : nil
       unless ready.is_a?(Hash) && ready["type"] == "ready"
         logger.warn "expected a ready message first"
         return reject(connection, "expected ready")
+      end
+
+      unless ready["protocol"] == Wire::VERSION
+        logger.warn "client speaks protocol #{ready["protocol"].inspect}, this server speaks #{Wire::VERSION}"
+        return reject(connection, "this server needs a newer socket2me client (protocol #{Wire::VERSION})")
       end
 
       username, token = ready.values_at("username", "token")
@@ -231,26 +263,41 @@ module Socket2Me
     end
 
     def reject(connection, message)
-      connection.write(JSON.dump(type: "error", message: message))
+      connection.send_text(JSON.dump(type: "error", message: message))
       connection.flush
       nil
     end
 
-    # The read loop: this fiber is the only reader of the connection. `read`
-    # returns nil when the client closes, which ends the loop.
-    def receive_messages(connection, conn_info)
-      while (message = connection.read)
-        payload = JSON.parse(message)
-        next unless payload.is_a?(Hash)
+    # Pings the client on a timer and drops it if it has stopped answering.
+    def watch(tunnel)
+      tunnel.spawn do
+        loop do
+          sleep @ping_seconds
+          if tunnel.silent_for > @liveness_seconds
+            logger.warn "user=#{tunnel.username} has not answered for #{tunnel.silent_for.round}s, dropping it"
+            tunnel.stop_serving
+            break
+          end
+          tunnel.send_message(JSON.dump(type: "ping", id: SecureRandom.hex(8)))
+        end
+      end
+    end
 
-        # Don't log full payloads: response messages carry base64 bodies
-        # that may contain sensitive data. Log only type/id.
-        logger.debug { "received message type=#{payload["type"].inspect} id=#{payload["id"].inspect}" }
-        case payload["type"]
+    # The read loop: this fiber is the only reader of the connection. `receive`
+    # returns nil when the client closes, which ends the loop.
+    def receive_messages(tunnel)
+      while (message = tunnel.receive)
+        envelope, body = message
+        logger.debug { "received message type=#{envelope["type"].inspect} id=#{envelope["id"].inspect}" }
+        case envelope["type"]
         when "response"
-          @broker.deliver_response(payload["id"], payload, conn_info)
+          tunnel.heard!
+          @broker.deliver_response(envelope["id"], [ envelope, body ], tunnel)
+        when "pong"
+          tunnel.heard!
         when "ping"
-          conn_info[:outbound].enqueue(JSON.dump(type: "pong", id: payload["id"]))
+          id = envelope["id"]
+          tunnel.send_message(JSON.dump(type: "pong", id: id.is_a?(String) ? id[0, 64] : nil))
         end
       end
     end
@@ -258,10 +305,15 @@ module Socket2Me
     # --- public side: an inbound HTTP request --------------------------------
 
     def handle_http_ingress(req)
+      # An upgrade request for anything but /ws has no body we can read to an
+      # end, and nothing behind a tunnel can accept an upgrade.
+      return json_error(400, "Bad request") if req.get_header("HTTP_UPGRADE")
+
       # Route by the Host header itself. Rack's `req.host` would let a caller
       # override it with X-Forwarded-Host or `Forwarded: host=`, which is the
       # same hole the old X-S2M-Username header was: a header choosing the tunnel.
-      username = extract_username_from_host(req.get_header("HTTP_HOST"))
+      host = req.get_header("HTTP_HOST").to_s.downcase.sub(/:\d+\z/, "")
+      username = extract_username_from_host(host)
       return no_client unless username && @registry.get(username)
 
       # Reject an oversized body by its declared length before reading any of
@@ -274,33 +326,35 @@ module Socket2Me
       body = read_body(req.body)
       return too_large if body.bytesize > @max_body_bytes
 
-      # Look the connection up only now. Reading the body waits on the network,
-      # and the client may have dropped or reconnected in the meantime. Nothing
-      # between this lookup and the enqueue waits, so the request cannot be
-      # handed to a connection that has already been torn down.
-      conn_info = @registry.get(username)
-      return no_client unless conn_info
+      # Look the tunnel up only now. Reading the body waits on the network, and
+      # the client may have dropped or reconnected in the meantime. Nothing from
+      # here to `send_message` waits, so the request cannot be handed to a
+      # tunnel that has already been torn down.
+      tunnel = @registry.get(username)
+      return no_client unless tunnel
 
       id = SecureRandom.uuid
-      @broker.register(id, conn_info)
-      conn_info[:outbound].enqueue(
-        JSON.dump(
-          type: "request",
-          id: id,
-          method: req.request_method,
-          path: req.fullpath,
-          headers: request_headers(req.env),
-          body_b64: Base64.strict_encode64(body)
-        )
-      )
+      envelope = request_envelope(id, req, body)
+      return json_error(431, "Request headers too large") if envelope.bytesize > REQUEST_ENVELOPE_BYTES
+      return busy unless tunnel.reserve(body.bytesize)
 
-      case (response = @broker.await_response(id, RESPONSE_TIMEOUT))
+      begin
+        @broker.register(id, tunnel)
+        tunnel.send_message(envelope, body.empty? ? nil : body)
+        answer(@broker.await_response(id, RESPONSE_TIMEOUT), host)
+      ensure
+        tunnel.release(body.bytesize)
+      end
+    end
+
+    def answer(response, host)
+      case response
       when nil
         json_error(504, "Upstream client timeout")
       when RequestBroker::DISCONNECTED
         json_error(502, "Client disconnected")
       else
-        client_response(response)
+        client_response(*response, host)
       end
     end
 
@@ -332,6 +386,20 @@ module Socket2Me
       body
     end
 
+    # The JSON half of a request message. Paths and header values are bytes, so
+    # they go through Wire.text; the body travels separately.
+    def request_envelope(id, req, body)
+      JSON.dump(
+        type: "request",
+        id: id,
+        method: req.request_method,
+        path: Wire.text(req.fullpath),
+        headers: request_headers(req.env),
+        remote_addr: caller_address(req),
+        body_bytes: body.bytesize
+      )
+    end
+
     # Every request header, with Rack's HTTP_FOO_BAR names turned back into
     # Foo-Bar. Nothing is removed here: the client decides what its local app
     # may see, and strips the headers a caller could use to spoof trust.
@@ -341,46 +409,99 @@ module Socket2Me
         next unless k.start_with?("HTTP_")
 
         name = k.sub(/^HTTP_/, "").split("_").map(&:capitalize).join("-")
-        headers[name] = v
+        headers[name] = Wire.text(v)
       end
-      headers["Content-Type"] = env["CONTENT_TYPE"] if env["CONTENT_TYPE"]
-      headers["Content-Length"] = env["CONTENT_LENGTH"] if env["CONTENT_LENGTH"]
+      headers["Content-Type"] = Wire.text(env["CONTENT_TYPE"]) if env["CONTENT_TYPE"]
+      headers["Content-Length"] = Wire.text(env["CONTENT_LENGTH"]) if env["CONTENT_LENGTH"]
       headers
+    end
+
+    # The address the request came from, as the proxy in front of us reports
+    # it: kamal-proxy discards any X-Forwarded-For the caller sent and writes
+    # the address of the connection it accepted. The client passes this on to
+    # the local app, which must never be led to believe a tunnelled request is
+    # local. Returns nil when there is no usable address; the client decides
+    # what to do then, and does not take our word that an address is public.
+    def caller_address(req)
+      candidate = req.get_header("HTTP_X_FORWARDED_FOR").to_s.split(",").last.to_s.strip
+      return nil if candidate.empty? || candidate.include?("/")
+
+      IPAddr.new(candidate).to_s
+    rescue IPAddr::Error
+      nil
     end
 
     # Turns the client's reply into a Rack response. The reply is checked rather
     # than trusted: anything malformed becomes a clean 502 here instead of a
     # broken response further down the stack.
-    def client_response(response)
-      status = Integer(response["status"], exception: false)
-      return bad_response("status #{response["status"].inspect}") unless status && (200..599).cover?(status)
+    def client_response(envelope, body, host)
+      status = envelope["status"]
+      return bad_response("status #{status.inspect}") unless status.is_a?(Integer) && (200..599).cover?(status)
 
-      headers = response_headers(response["headers"])
+      headers = response_headers(envelope["headers"], host)
       return bad_response("headers") unless headers
 
-      [ status, headers, [ Base64.strict_decode64(response["body_b64"].to_s) ] ]
-    rescue ArgumentError
-      bad_response("body is not base64")
+      [ status, headers, [ body || "" ] ]
     end
 
-    # Returns Rack response headers, or nil if any name or value is not a valid
-    # header. A header sent more than once (Set-Cookie, typically) arrives as an
-    # array and leaves as an array, which Rack writes as one line per value.
-    def response_headers(raw)
+    # Returns Rack response headers, or nil if anything in them is not
+    # acceptable. Values arrive as lists, one entry per header line, and a
+    # header sent more than once (Set-Cookie, typically) leaves as a list too,
+    # which Rack writes as one line per value.
+    def response_headers(raw, host)
       return {} if raw.nil?
       return nil unless raw.is_a?(Hash)
 
       headers = {}
       raw.each do |name, value|
         name = name.to_s.downcase
-        values = Array(value)
-        return nil unless name.match?(HEADER_NAME)
-        return nil unless values.all? { |v| v.is_a?(String) && !v.match?(CONTROL_CHARACTER) }
+        # Rack treats response keys starting with "rack." as instructions to
+        # the server (rack.protocol, rack.hijack), not as headers.
+        return nil unless name.match?(HEADER_NAME) && !name.start_with?("rack.")
+
+        values = Array(value).map { |v| header_value(v) }
         next if DROPPED_RESPONSE_HEADERS.include?(name) || values.empty?
 
+        values = values.map { |v| confine_cookie(v, host) } if name == "set-cookie"
         (headers[name] ||= []).concat(values)
       end
+      return nil unless sendable?(headers)
+
       headers.transform_values { |values| values.length == 1 ? values.first : values }
+    rescue Wire::Invalid
+      nil
+    end
+
+    def header_value(value)
+      bytes = Wire.bytes(value)
+      raise Wire::Invalid, "control character in a header value" if bytes.match?(CONTROL_BYTE)
+
+      bytes.ascii_only? ? bytes.force_encoding(Encoding::UTF_8) : bytes
+    end
+
+    # Some headers may appear only once (Content-Type, Location, …). The HTTP
+    # library enforces that when it writes the response, by which point it is
+    # too late for a clean error, so ask it now.
+    def sendable?(headers)
+      checked = Protocol::HTTP::Headers.new
+      headers.each { |name, values| values.each { |value| checked.add(name, value) } }
+      checked.to_h
+      true
+    rescue StandardError
+      false
+    end
+
+    # Every user's hostname is a subdomain of the same site, so a cookie set
+    # with `Domain=socket2me.dev` would be sent to every other user's tunnel.
+    # A Domain attribute naming anything but this exact host is removed, which
+    # leaves the cookie tied to the host that set it.
+    def confine_cookie(cookie, host)
+      pair, *attributes = cookie.split(";")
+      kept = attributes.reject do |attribute|
+        name, value = attribute.split("=", 2)
+        name.to_s.strip.casecmp?("domain") && value.to_s.strip.delete_prefix(".").downcase != host
+      end
+      [ pair, *kept ].join(";")
     end
 
     def bad_response(reason)
@@ -390,6 +511,12 @@ module Socket2Me
 
     def no_client
       json_error(503, "No active socket2me client for user")
+    end
+
+    # The client already has as much outstanding as it is allowed.
+    def busy
+      status, headers, body = json_error(503, "Tunnel busy")
+      [ status, headers.merge("retry-after" => "1"), body ]
     end
 
     def too_large

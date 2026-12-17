@@ -7,27 +7,28 @@
 #   bin/smoke                         boots its own server on a free port
 #   bin/smoke URL USERNAME TOKEN      checks a server that is already running,
 #                                     e.g. the Docker image on a published port
-#   SMOKE_LIMITS=1 bin/smoke URL ...  also runs the size-limit checks; the server
-#                                     must have been started with
-#                                     S2M_MAX_BODY=20000 S2M_MAX_MESSAGE=100000
+#   SMOKE_LIMITS=1 bin/smoke URL ...  also runs the checks that need small
+#                                     limits; start that server with the
+#                                     settings in LIMITS below
+#   bin/smoke --limits                prints those settings as NAME=value lines
+#                                     (bin/smoke-image reads them)
 #
-# What this catches that `rake test` cannot, because the unit tests call the
-# Rack app directly and never touch a socket:
+# What this catches that `rake test` cannot, because the unit tests never open
+# a socket:
+#   - envelopes and binary bodies really pair up on a live connection, and
+#     arbitrary bytes survive the trip in both directions
 #   - a repeated response header (Set-Cookie) really leaves as separate lines
-#   - a plain request to /ws gets a 426 from the running server
-#   - the message size cap is enforced on a real connection, before auth and
-#     after, and compression is off so the cap counts real bytes
+#   - a peer flooding tiny frames, before or after login, is cut off and the
+#     server keeps answering everyone else meanwhile
+#   - a client that stops reading is noticed and dropped
+#   - the size and in-flight limits hold on a real connection
 #   - a client that disconnects mid-request fails that request at once
 #   - Host alone picks the tunnel when the request arrives over HTTP
-#
-# The size-limit checks need a server started with small limits, so by default
-# they only run in the self-booting mode.
 
 require "bundler/setup"
 require "async"
 require "async/http/endpoint"
 require "async/websocket/client"
-require "base64"
 require "json"
 require "net/http"
 require "socket"
@@ -37,11 +38,23 @@ require "yaml"
 
 ROOT = File.expand_path("..", __dir__)
 OTHER_USER = "m4q9zt2rv8nb"
+PROTOCOL = 2
+# Small limits, so the limit checks finish quickly.
+LIMITS = {
+  "S2M_MAX_BODY" => "20000", "S2M_MAX_RESPONSE" => "100000", "S2M_MAX_IN_FLIGHT" => "4",
+  "S2M_PING_SECONDS" => "1", "S2M_LIVENESS_SECONDS" => "3", "S2M_AUTH_TIMEOUT" => "3"
+}.freeze
+
+if ARGV == [ "--limits" ]
+  puts(LIMITS.map { |name, value| "#{name}=#{value}" })
+  exit
+end
 
 external = ARGV.length == 3
 if external
   base = URI(ARGV[0])
-  username, token = ARGV[1], ARGV[2]
+  username = ARGV[1]
+  token = ARGV[2]
 else
   abort "usage: bin/smoke [URL USERNAME TOKEN]" unless ARGV.empty?
 
@@ -52,9 +65,10 @@ else
   users = Tempfile.create([ "smoke-users", ".yml" ])
   users.write({ "users" => { username => token } }.to_yaml)
   users.flush
-  env = { "S2M_USERS" => nil, "S2M_USERS_PATH" => users.path, "S2M_MAX_BODY" => "20000", "S2M_MAX_MESSAGE" => "100000" }
+  env = LIMITS.merge("S2M_USERS" => nil, "S2M_USERS_PATH" => users.path)
+  log = ENV["SMOKE_LOG"] || File::NULL
   server = Process.spawn(env, "bundle", "exec", "falcon", "serve", "--bind", base.to_s, "--count", "1",
-    chdir: ROOT, out: File::NULL, err: File::NULL)
+    chdir: ROOT, out: log, err: log)
   at_exit do
     Process.kill("TERM", server)
     Process.wait(server)
@@ -69,41 +83,85 @@ else
   end
 end
 
+with_limits = !external || ENV["SMOKE_LIMITS"]
 HOST = "#{username}.socket2me.dev".freeze
 WS = Async::HTTP::Endpoint.parse("#{base.scheme == "https" ? "wss" : "ws"}://#{base.host}:#{base.port}/ws",
   alpn_protocols: [ "http/1.1" ])
 
-# The scripted client's answer to each request, chosen by path.
-def reply_for(request)
-  headers = { "Content-Type" => "text/plain" }
-  body = "hello"
-  case request["path"]
-  when "/cookies" then headers = { "Set-Cookie" => [ "a=1; Path=/", "b=2; Path=/" ] }
-  when "/length"  then headers = { "Content-Length" => "999", "Transfer-Encoding" => "chunked" }
-  when "/crlf"    then headers = { "X-Test" => "a\r\nInjected: yes" }
-  when "/status"  then return { status: 99_999 }
-  when "/huge"    then body = "x" * 300_000
-  when "/vanish"  then return nil
+# Each byte becomes the character with the same number, as lib/wire.rb does.
+def wire(bytes)
+  bytes.b.force_encoding(Encoding::ISO_8859_1).encode(Encoding::UTF_8)
+end
+
+# The scripted client's answer to each request, chosen by path. Returns
+# [status, headers, body], or nil to walk away without answering.
+def reply_for(request, body)
+  case request["path"].split("?", 2).first
+  when "/cookies" then [ 200, { "set-cookie" => [ "a=1; Path=/", "b=2; Path=/" ] }, "hello" ]
+  when "/domain"  then [ 200, { "set-cookie" => [ "sid=x; Domain=socket2me.dev; Path=/", "ok=1; Domain=#{HOST}" ] }, "" ]
+  when "/length"  then [ 200, { "content-length" => [ "999" ], "transfer-encoding" => [ "chunked" ] }, "hello" ]
+  when "/crlf"    then [ 200, { "x-test" => [ "a\r\nInjected: yes" ] }, "hello" ]
+  when "/rack"    then [ 200, { "rack.protocol" => [ "websocket" ] }, "hello" ]
+  when "/twice"   then [ 200, { "content-type" => [ "text/plain", "text/html" ] }, "hello" ]
+  when "/status"  then [ 99_999, {}, "hello" ]
+  when "/bytes"   then [ 200, { "x-latin" => [ wire("caf\xE9".b) ] }, (0..255).map(&:chr).join.b ]
+  when "/echo"    then [ 200, { "content-type" => [ "application/json" ] },
+                         JSON.dump(request.slice("method", "path", "headers", "remote_addr", "body_bytes")) ]
+  when "/mirror"  then [ 200, {}, body.to_s ]
+  when "/huge"    then [ 200, {}, "x" * 300_000 ]
+  when "/hold"    then sleep(2) && [ 200, {}, "held" ]
+  when "/vanish"  then nil
+  else [ 200, { "content-type" => [ "text/plain" ] }, "hello" ]
   end
-  { status: 200, headers: headers, body_b64: Base64.strict_encode64(body) }
+end
+
+def read_message(connection)
+  message = connection.read or return nil
+  envelope = JSON.parse(message.buffer)
+  body = envelope["body_bytes"].to_i.positive? ? connection.read.buffer : nil
+  [ envelope, body ]
+end
+
+def login(connection, username, token)
+  connection.send_text(JSON.dump(type: "ready", username: username, token: token, protocol: PROTOCOL))
+  connection.flush
+  read_message(connection)&.first
+end
+
+# Answers one request in a fiber of its own. A method, so that each fiber has
+# its own `request` and `body` instead of sharing the read loop's variables.
+def answer(task, connection, request, body)
+  task.async do
+    status, headers, payload = reply_for(request, body)
+    if status.nil?
+      connection.close
+    else
+      reply = { type: "response", id: request["id"], status: status, headers: headers, body_bytes: payload.bytesize }
+      connection.send_text(JSON.dump(reply))
+      connection.send_binary(payload) unless payload.empty?
+      connection.flush
+    end
+  end
 end
 
 # Connects a tunnel in its own thread and answers requests until the server
-# hangs up or a reply of nil says to walk away mid-request.
-def start_tunnel(username, token)
+# hangs up or a reply of nil says to walk away mid-request. Requests are
+# answered in their own fibers, so a slow one does not hold up the rest.
+def start_tunnel(username, token, seen: nil)
   Thread.new do
-    Async do
+    Async do |task|
       Async::WebSocket::Client.connect(WS) do |connection|
-        connection.write(JSON.dump(type: "ready", username: username, token: token))
-        connection.flush
-        connection.read
-        while (message = connection.read)
-          request = JSON.parse(message)
-          next unless request["type"] == "request"
-
-          reply = reply_for(request) or break
-          connection.write(JSON.dump({ type: "response", id: request["id"] }.merge(reply)))
-          connection.flush
+        login(connection, username, token)
+        while (message = read_message(connection))
+          envelope, body = message
+          seen&.push(envelope)
+          case envelope["type"]
+          when "ping"
+            connection.send_text(JSON.dump(type: "pong", id: envelope["id"]))
+            connection.flush
+          when "request"
+            answer(task, connection, envelope, body)
+          end
         end
       end
     rescue StandardError
@@ -112,11 +170,16 @@ def start_tunnel(username, token)
   end
 end
 
-def call(base, path, method: "GET", host: HOST, headers: {}, body: nil)
+def call(base, path, method: "GET", host: HOST, headers: {}, body: nil, chunked: false)
   request = Net::HTTP.const_get(method.capitalize).new(path)
   request["Host"] = host
   headers.each { |name, value| request[name] = value }
-  request.body_stream = StringIO.new(body) if body
+  if chunked
+    request["Transfer-Encoding"] = "chunked"
+    request.body_stream = StringIO.new(body)
+  elsif body
+    request.body = body
+  end
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   response = Net::HTTP.start(base.host, base.port, use_ssl: base.scheme == "https", read_timeout: 45) do |http|
     http.request(request)
@@ -125,14 +188,57 @@ def call(base, path, method: "GET", host: HOST, headers: {}, body: nil)
 end
 
 # Waits until the tunnel is registered, so a check never races the connect.
-def connect(base, username, token)
-  start_tunnel(username, token)
+def connect(base, username, token, **options)
+  thread = start_tunnel(username, token, **options)
   50.times do
-    return if call(base, "/ready").first.code != "503"
+    return thread if call(base, "/ready").first.code != "503"
 
     sleep 0.1
   end
   abort "tunnel never became ready — wrong username or token?"
+end
+
+# A WebSocket upgraded by hand, for sending frames no well-behaved client would.
+def raw_socket(base)
+  socket = TCPSocket.new(base.host, base.port)
+  socket.write("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" \
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+  head = +""
+  head << socket.readpartial(4096) until head.include?("\r\n\r\n")
+  abort "upgrade refused: #{head.lines.first}" unless head.start_with?("HTTP/1.1 101")
+  socket
+end
+
+def text_frame(string)
+  length = string.bytesize
+  header = length < 126 ? [ 0x81, length ].pack("CC") : [ 0x81, 126, length ].pack("CCn")
+  header + string
+end
+
+# Writes `frame` over and over for up to `seconds`, while a second thread keeps
+# asking for /up. Returns how long the server took to cut the flood off (nil if
+# it never did) and the slowest /up answer seen meanwhile.
+def flood(base, socket, frame, seconds: 6)
+  chunk = frame * 4096
+  slowest = 0.0
+  prober = Thread.new do
+    loop do
+      _, took = call(base, "/up", host: "x")
+      slowest = [ slowest, took ].max
+      sleep 0.1
+    end
+  end
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  cut_after = nil
+  begin
+    socket.write(chunk) while Process.clock_gettime(Process::CLOCK_MONOTONIC) - started < seconds
+  rescue SystemCallError, IOError
+    cut_after = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+  prober.kill
+  [ cut_after, slowest ]
+ensure
+  socket.close unless socket.closed?
 end
 
 failures = 0
@@ -141,7 +247,10 @@ check = lambda do |name, passed, detail = nil|
   puts "#{passed ? "ok  " : "FAIL"}  #{name}#{"  (#{detail})" unless passed || detail.nil?}"
 end
 
-connect(base, username, token)
+seen = []
+connect(base, username, token, seen: seen)
+
+# --- relaying ---------------------------------------------------------------
 
 res, = call(base, "/up", host: "anything")
 check.call("/up answers without a user host", res.code == "200" && res.body == "ok", res.code)
@@ -152,50 +261,131 @@ check.call("plain request to /ws is 426", res.code == "426", res.code)
 res, = call(base, "/hello")
 check.call("request is relayed and answered", res.code == "200" && res.body == "hello", res.code)
 
+every_byte = (0..255).map(&:chr).join.b
+res, = call(base, "/mirror", method: "POST", body: every_byte)
+check.call("a request body arrives byte for byte", res.code == "200" && res.body.b == every_byte, res.code)
+
+res, = call(base, "/bytes")
+check.call("a response body arrives byte for byte", res.code == "200" && res.body.b == every_byte, res.code)
+check.call("a non-ASCII response header arrives byte for byte", res["x-latin"].to_s.b == "caf\xE9".b, res["x-latin"].inspect)
+
+res, = call(base, "/echo?q=caf%C3%A9", headers: { "X-Thing" => "caf\xFF".b, "X-Forwarded-For" => "203.0.113.9" })
+echo = res.code == "200" ? JSON.parse(res.body) : {}
+check.call("a non-UTF-8 request header is relayed, not a 500",
+  res.code == "200" && echo.dig("headers", "X-Thing") == wire("caf\xFF".b), "#{res.code} #{res.body.to_s[0, 80]}")
+check.call("the caller's address reaches the client", echo["remote_addr"] == "203.0.113.9", echo["remote_addr"].inspect)
+
 res, = call(base, "/cookies")
 check.call("two Set-Cookie headers stay two lines", res.get_fields("set-cookie") == [ "a=1; Path=/", "b=2; Path=/" ],
   res.get_fields("set-cookie").inspect)
+
+# --- what a client may not make the server send ------------------------------
+
+res, = call(base, "/domain")
+check.call("a cookie cannot be scoped to the whole site",
+  res.get_fields("set-cookie") == [ "sid=x; Path=/", "ok=1; Domain=#{HOST}" ], res.get_fields("set-cookie").inspect)
 
 res, = call(base, "/length")
 check.call("client cannot set Content-Length", res.code == "200" && res["content-length"] == "5" && res.body == "hello",
   res["content-length"].inspect)
 
-res, = call(base, "/crlf")
-check.call("header with a line break is a clean 502", res.code == "502" && res["injected"].nil?, res.code)
+{ "/crlf" => "header with a line break", "/rack" => "rack.* header name", "/twice" => "repeated Content-Type",
+  "/status" => "out-of-range status" }.each do |path, label|
+  res, = call(base, path)
+  check.call("#{label} is a clean 502", res.code == "502" && res["injected"].nil?, res.code)
+end
 
-res, = call(base, "/status")
-check.call("out-of-range status is 502", res.code == "502", res.code)
+# --- routing -----------------------------------------------------------------
 
 # Host names a user who is not connected; the headers name the one who is.
 spoof = { "X-Forwarded-Host" => HOST, "Forwarded" => "host=#{HOST}", "X-S2M-Username" => username }
 res, = call(base, "/hello", host: "#{OTHER_USER}.socket2me.dev", headers: spoof)
 check.call("headers cannot choose the tunnel", res.code == "503", res.code)
 
-if !external || ENV["SMOKE_LIMITS"]
-  res, = call(base, "/upload", method: "POST", headers: { "Transfer-Encoding" => "chunked" }, body: "x" * 50_000)
+res, = call(base, "/hello", headers: { "Upgrade" => "websocket", "Connection" => "Upgrade" })
+check.call("an upgrade request for an ordinary path is refused", res.code == "400", res.code)
+
+# --- hostile peers -----------------------------------------------------------
+
+pong = "\x8A\x00".b
+cut, slowest = flood(base, raw_socket(base), pong)
+check.call("frame flood before login is cut off", !cut.nil? && cut < 3, "cut after #{cut.inspect}s")
+check.call("server keeps answering during that flood", slowest < 1, "slowest /up #{slowest.round(2)}s")
+
+socket = raw_socket(base)
+socket.write(text_frame(JSON.dump(type: "ready", username: OTHER_USER, token: "wrong", protocol: PROTOCOL)))
+answer = socket.readpartial(4096)
+check.call("a wrong token is refused", answer.include?("unauthorized"), answer.inspect)
+socket.close
+
+socket = raw_socket(base)
+socket.write(text_frame("x" * 5000))
+refused = begin
+  socket.readpartial(4096)
+  IO.select([ socket ], nil, nil, 3) ? socket.read_nonblock(1, exception: false).nil? : false
+rescue SystemCallError, EOFError
+  true
+end
+check.call("an oversized message before login is refused", refused)
+socket.close
+
+if with_limits
+  # Connects and says nothing. The server must hang up by itself: either a
+  # WebSocket close frame (first byte 0x88) or the socket closing.
+  socket = raw_socket(base)
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  farewell = begin
+    IO.select([ socket ], nil, nil, 8) ? socket.read_nonblock(4096, exception: false) : :still_open
+  rescue SystemCallError, EOFError
+    nil
+  end
+  waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  dropped = farewell.nil? || (farewell.is_a?(String) && farewell.getbyte(0) == 0x88)
+  check.call("a peer that never logs in is dropped at the auth deadline", dropped && waited.between?(2, 6),
+    "#{farewell.inspect} after #{waited.round(1)}s")
+  socket.close
+
+  res, = call(base, "/upload", method: "POST", body: "x" * 50_000, chunked: true)
   check.call("oversized body without Content-Length is 413", res.code == "413", res.code)
 
+  # Six at once against a limit of four: the surplus is turned away at once.
+  codes = 6.times.map { Thread.new { call(base, "/hold").first } }.map { |thread| [ thread.value.code, thread.value["retry-after"] ] }
+  check.call("requests beyond the in-flight limit get a 503", codes.count([ "503", "1" ]) == 2 && codes.count { |code, _| code == "200" } == 4,
+    codes.inspect)
+
   res, took = call(base, "/huge")
-  check.call("oversized client message drops the client and fails the request at once",
-    res.code == "502" && took < 5, "#{res.code} in #{took.round(1)}s")
+  check.call("oversized response drops the client and fails the request at once", res.code == "502" && took < 5,
+    "#{res.code} in #{took.round(1)}s")
   connect(base, username, token)
 
-  outcome =
-    begin
-      Sync do
-        Async::WebSocket::Client.connect(WS) do |connection|
-          connection.write(JSON.dump(type: "ready", username: "x" * 100_000, token: "y"))
-          connection.flush
-          connection.read
-        end
-      end
-    rescue StandardError => e
-      e
-    end
-  check.call("oversized message before auth is refused", outcome.nil? || outcome.is_a?(StandardError), outcome.inspect)
+  # Logged in, then floods: the allowance runs out and the server hangs up.
+  socket = raw_socket(base)
+  socket.write(text_frame(JSON.dump(type: "ready", username: username, token: token, protocol: PROTOCOL)))
+  socket.readpartial(4096)
+  cut, slowest = flood(base, socket, pong)
+  check.call("frame flood after login is cut off", !cut.nil? && cut < 3, "cut after #{cut.inspect}s")
+  check.call("server keeps answering during that flood too", slowest < 1, "slowest /up #{slowest.round(2)}s")
+
+  # Logged in, then deaf: never reads, never answers a ping.
+  socket = raw_socket(base)
+  socket.write(text_frame(JSON.dump(type: "ready", username: username, token: token, protocol: PROTOCOL)))
+  sleep 6
   res, = call(base, "/hello")
-  check.call("server still serves after the refused message", res.code == "200", res.code)
+  check.call("a client that stops answering is dropped", res.code == "503", res.code)
+  socket.close
+  connect(base, username, token, seen: seen)
 end
+
+# --- two logins, and a disconnect --------------------------------------------
+
+first = seen.dup
+connect(base, username, token)
+sleep 0.5
+replaced = (seen - first).find { |envelope| envelope["type"] == "error" }
+check.call("an older tunnel is told when a newer login replaces it", replaced.to_h["message"].to_s.include?("replaced"), replaced.inspect)
+
+res, = call(base, "/hello")
+check.call("the newer tunnel serves requests", res.code == "200", res.code)
 
 res, took = call(base, "/vanish")
 check.call("client disconnecting mid-request fails it at once", res.code == "502" && took < 5,

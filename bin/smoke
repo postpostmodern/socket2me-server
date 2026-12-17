@@ -209,6 +209,23 @@ def raw_socket(base)
   socket
 end
 
+# Everything the server sends on a raw socket until it has been quiet for
+# `quiet` seconds or has hung up. Returns [bytes, hung_up]. One read is not
+# enough: a frame's header and its payload can arrive in separate packets.
+def drain(socket, quiet: 1)
+  bytes = "".b
+  loop do
+    return [ bytes, false ] unless IO.select([ socket ], nil, nil, quiet)
+
+    chunk = socket.read_nonblock(4096, exception: false)
+    return [ bytes, true ] if chunk.nil?
+
+    bytes << chunk if chunk.is_a?(String)
+  end
+rescue SystemCallError, EOFError
+  [ bytes, true ]
+end
+
 def text_frame(string)
   length = string.bytesize
   header = length < 126 ? [ 0x81, length ].pack("CC") : [ 0x81, 126, length ].pack("CCn")
@@ -314,19 +331,14 @@ check.call("server keeps answering during that flood", slowest < 1, "slowest /up
 
 socket = raw_socket(base)
 socket.write(text_frame(JSON.dump(type: "ready", username: OTHER_USER, token: "wrong", protocol: PROTOCOL)))
-answer = socket.readpartial(4096)
+answer, = drain(socket)
 check.call("a wrong token is refused", answer.include?("unauthorized"), answer.inspect)
 socket.close
 
 socket = raw_socket(base)
 socket.write(text_frame("x" * 5000))
-refused = begin
-  socket.readpartial(4096)
-  IO.select([ socket ], nil, nil, 3) ? socket.read_nonblock(1, exception: false).nil? : false
-rescue SystemCallError, EOFError
-  true
-end
-check.call("an oversized message before login is refused", refused)
+said, refused = drain(socket, quiet: 3)
+check.call("an oversized message before login is refused", refused, "still connected; received #{said.inspect}")
 socket.close
 
 if with_limits

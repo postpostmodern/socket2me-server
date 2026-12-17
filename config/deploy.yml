@@ -18,9 +18,32 @@ service: socket2me
 # ghcr.io requires the whole path be lowercase.
 image: <%= ENV.fetch("REGISTRY_USER").downcase %>/socket2me
 
+# The host is shared, so the container is fenced in rather than given the run
+# of the machine. Each option is a `docker run` flag.
+#
+# - memory / memory-swap: a ceiling of 512MB with no swap on top. Idle, the app
+#   uses about 55MB; what grows it is request and response bodies in flight
+#   (see the S2M_MAX_* settings in app.rb). Past the ceiling the kernel kills
+#   this container and Docker restarts it — every tunnel reconnects — instead
+#   of the host running short and taking the neighbours down with it.
+# - pids-limit: a ceiling on processes and threads. The app is one process.
+# - cap-drop / no-new-privileges: no Linux capabilities, and no way to gain any.
+#   It runs as uid 1000 and needs none.
+# - read-only: the filesystem cannot be written, so nothing can be dropped into
+#   the image at runtime. /tmp is a small in-memory scratch area, with HOME
+#   pointed at it (see env below) for anything that insists on a home directory.
 servers:
   web:
-    - <%= ENV.fetch("DEPLOY_HOST") %>
+    hosts:
+      - <%= ENV.fetch("DEPLOY_HOST") %>
+    options:
+      memory: 512m
+      memory-swap: 512m
+      pids-limit: 256
+      cap-drop: ALL
+      security-opt: no-new-privileges
+      read-only: true
+      tmpfs: "/tmp:rw,noexec,nosuid,size=16m"
 
 # kamal-proxy is SHARED with the other apps on this host and routes by Host.
 #
@@ -31,26 +54,29 @@ servers:
 # nor a route. Adding a user: bin/new-user → commit users.yml → add the token to
 # S2M_USERS in 1Password → deploy.
 #
-# Never run `kamal proxy reboot` here: it recreates the single proxy container
-# and drops the routing table for every app on the box.
+# Never run `kamal proxy reboot` here as part of a deploy: it stops and replaces
+# the one proxy container, which interrupts every app on the box.
 proxy:
   ssl: true
   hosts:
 <% Socket2Me::Roster.hosts(ENV.fetch("DEPLOY_DOMAIN")).each do |host| %>
     - <%= host %>
 <% end %>
-  # Ingress waits up to 30s for the tunnel client to answer. The proxy must
-  # wait longer than the app, or it returns its own 502 first and the app's
-  # 504 is never seen.
+  # The app waits up to 30s for the tunnel client to answer. The proxy must
+  # wait longer than the app, or it answers with an error of its own first and
+  # the app's 504 is never seen.
   response_timeout: 60
-  # Match S2M_MAX_BODY (10MB). The proxy default is 1GB.
+  # The same limit as S2M_MAX_BODY (10MB), so an oversized upload is turned
+  # away at the proxy and never reaches the app.
   buffering:
     max_request_body: 10485760
 
 # GitHub Container Registry rather than Docker Hub, whose free plan allows a
 # single private repository. New ghcr.io packages are private by default;
-# confirm that after the first push. The token is a GitHub PAT with
-# `write:packages`, not a password.
+# confirm that after the first push. The token is a GitHub personal access
+# token (classic) with the `write:packages` scope and nothing else: Kamal logs
+# in to the registry with it on the deploy host, so it should be able to do no
+# more than push and pull images. See docs/deployment.md.
 registry:
   server: ghcr.io
   username: <%= ENV.fetch("REGISTRY_USER") %>
@@ -58,6 +84,10 @@ registry:
     - KAMAL_REGISTRY_PASSWORD
 
 env:
+  clear:
+    # The filesystem is read-only (see servers above); /tmp is the one place
+    # that can be written.
+    HOME: /tmp
   secret:
     # "user:token,user:token" — the token half of the roster. Its keys must equal
     # config/users.yml exactly or the app refuses to serve and the deploy fails

@@ -10,8 +10,9 @@
 #     with a message that never mentions users.yml
 #   - config/deploy.yml, rendered through ERB, yields exactly one proxy host per
 #     roster user and nothing else
-#   - if S2M_USERS is in the environment (e.g. under `op run`), its keys equal
-#     the roster exactly, which is the same check the app performs at boot
+#   - if S2M_USERS is in the environment, its keys equal the roster exactly,
+#     which is the same check the app performs at boot. Without it the tokens
+#     are NOT checked, and the output says so.
 
 require "bundler/setup"
 require "yaml"
@@ -49,7 +50,7 @@ if ENV["S2M_USERS"]
   end
   token_note = "S2M_USERS matches"
 else
-  token_note = "S2M_USERS not set, token check skipped"
+  token_note = "tokens NOT checked (S2M_USERS is not in the environment)"
 end
 
 puts "roster ok: #{names.length} user(s); deploy.yml hosts match; #{token_note}"

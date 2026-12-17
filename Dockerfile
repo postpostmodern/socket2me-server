@@ -5,9 +5,10 @@
 #   docker build -t socket2me .
 #   docker run -d -p 80:80 -e S2M_USERS=user:token --name socket2me socket2me
 
-# Make sure RUBY_VERSION matches the Ruby version in .ruby-version
-ARG RUBY_VERSION=4.0.10
-FROM docker.io/library/ruby:$RUBY_VERSION-slim AS base
+# The Ruby version is written out here, not passed in as a build argument, so
+# that Dependabot can see it and open a pull request for each new 4.0.x release
+# (.github/dependabot.yml). This line is what production runs.
+FROM docker.io/library/ruby:4.0.10-slim AS base
 
 WORKDIR /app
 
@@ -15,7 +16,7 @@ WORKDIR /app
 # this one runs for weeks between deploys; preloading meaningfully lowers
 # steady-state RSS.
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y curl libjemalloc2 && \
+    apt-get install --no-install-recommends -y libjemalloc2 && \
     ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
@@ -47,19 +48,27 @@ FROM base
 # lets package permissions inherit from the repo rather than being managed apart.
 LABEL org.opencontainers.image.source="https://github.com/postpostmodern/socket2me-server"
 
-# Run as a non-root user that owns only the runtime files
+# Run as a non-root user. The code and the gems stay owned by root, so the app
+# can read them and cannot change them. (In production the whole filesystem is
+# read-only as well; see config/deploy.yml.)
 RUN groupadd --system --gid 1000 app && \
     useradd app --uid 1000 --gid 1000 --create-home --shell /bin/bash
-USER 1000:1000
 
-COPY --chown=app:app --from=build "${BUNDLE_PATH}" "${BUNDLE_PATH}"
-COPY --chown=app:app --from=build /app /app
+COPY --from=build "${BUNDLE_PATH}" "${BUNDLE_PATH}"
+COPY --from=build /app /app
+
+# The official Ruby image leaves the gem directory writable by everyone, so
+# that any user can `gem install` into it. Nothing should here.
+RUN chmod -R go-w "${BUNDLE_PATH}"
+
+USER 1000:1000
 
 # One reactor process on port 80 — Kamal's default app_port, so deploy.yml needs
 # no override, and the same port the other apps on this host use (they bind it
 # as uid 1000 too). 0.0.0.0 here is the container's own network namespace: the
-# port is never published on the host and only kamal-proxy reaches it, which is
-# the container equivalent of the old loopback bind. --count 1 keeps the
-# in-memory connection registry correct.
+# port is not published on the host, so nothing outside the machine reaches it
+# except through kamal-proxy. Containers on the same Docker network (the other
+# apps on this host) can connect to it directly. --count 1 keeps the in-memory
+# connection registry correct.
 EXPOSE 80
 CMD ["bundle", "exec", "falcon", "serve", "--bind", "http://0.0.0.0:80", "--count", "1"]

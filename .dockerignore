@@ -26,6 +26,9 @@
 /mise.toml
 /bin/kamal
 /bin/check-roster
+/bin/smoke
+/bin/smoke-image
+/.github
 /test
 /docs
 /Rakefile

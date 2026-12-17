@@ -1,0 +1,150 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Builds the production image and runs bin/smoke against a container started
+# with the same restrictions that config/deploy.yml puts on the real one.
+#
+#   bin/smoke-image
+#
+# Needs Docker. The image is built for this machine's architecture, so that the
+# checks run at native speed; production is built for amd64 by Kamal.
+#
+# What this catches that bin/smoke on its own cannot, because that runs the
+# code from this directory with every gem group installed:
+#   - a new Ruby or base image that no longer builds, boots or passes
+#   - a gem missing from the production bundle
+#   - the app needing to write a file, hold a capability or start more
+#     processes than the container is allowed
+#   - the image running as root, or carrying files it should not (the tests,
+#     the deploy configuration, a token file)
+#   - the tokens in S2M_USERS no longer being checked against the roster
+
+require "bundler/setup"
+require "erb"
+require "net/http"
+require "open3"
+require "socket"
+require "tempfile"
+require "yaml"
+
+ROOT = File.expand_path("..", __dir__)
+Dir.chdir(ROOT)
+IMAGE = "socket2me:smoke"
+NAME = "socket2me-smoke-#{Process.pid}".freeze
+USER = "k7x2pq9wz3ma"
+TOKEN = "image-#{rand(36**12).to_s(36)}".freeze
+
+def run(*command)
+  output, status = Open3.capture2e(*command)
+  [ output, status.success? ]
+end
+
+failures = 0
+check = lambda do |name, ok, detail = nil|
+  failures += 1 unless ok
+  puts "#{ok ? "ok  " : "FAIL"} - #{name}#{" (#{detail})" unless ok || detail.nil?}"
+end
+
+# The `docker run` flags come from config/deploy.yml itself, so this cannot
+# drift from what is deployed. Rendering it needs the settings that normally
+# come from .kamal/env; placeholders will do, since only the flags are read.
+placeholders = { "DEPLOY_HOST" => "192.0.2.1", "DEPLOY_DOMAIN" => "example.test", "REGISTRY_USER" => "example" }
+placeholders.each { |name, value| ENV[name] ||= value }
+deploy = YAML.safe_load(ERB.new(File.read("config/deploy.yml")).result)
+options = deploy.dig("servers", "web", "options") || abort("config/deploy.yml has no servers.web.options")
+restrictions = options.flat_map { |flag, value| value == true ? [ "--#{flag}" ] : [ "--#{flag}", value.to_s ] }
+settings = deploy.dig("env", "clear").to_h.flat_map { |name, value| [ "--env", "#{name}=#{value}" ] }
+ruby_wanted = File.read("Dockerfile")[/^FROM \S+ruby:(\d+\.\d+\.\d+)/, 1] || abort("no Ruby version on the FROM line")
+
+puts "building #{IMAGE} (Ruby #{ruby_wanted})…"
+output, built = run("docker", "build", "--quiet", "--tag", IMAGE, ".")
+abort "docker build failed:\n#{output}" unless built
+
+# --- what is in the image ------------------------------------------------------
+
+uid, = run("docker", "run", "--rm", IMAGE, "id", "-u")
+check.call("the image runs as an unprivileged user", uid.strip == "1000", uid.strip)
+
+version, = run("docker", "run", "--rm", IMAGE, "ruby", "-e", "print RUBY_VERSION")
+check.call("the image has the Ruby named in the Dockerfile", version == ruby_wanted, version)
+
+# tmp/ is where working files live on a developer's machine; none may ship.
+unwanted = %w[test docs .kamal .git .github config/deploy.yml config/server.yml Dockerfile]
+listing = "for f in #{unwanted.join(" ")}; do [ -e \"$f\" ] && echo \"$f\"; done; ls -A tmp 2>/dev/null | grep -v '^\\.keep$' | sed 's#^#tmp/#'; true"
+present, = run("docker", "run", "--rm", IMAGE, "sh", "-c", listing)
+check.call("the image carries no tests, working files, deploy files or tokens", present.strip.empty?, present.split.join(", "))
+
+writable, = run("docker", "run", "--rm", IMAGE, "sh", "-c", "find /app /usr/local/bundle -writable -print -quit")
+check.call("the app cannot change its own code or gems", writable.strip.empty?, writable.strip)
+
+_, has_dev_gem = run("docker", "run", "--rm", IMAGE, "bundle", "exec", "ruby", "-e", "require 'minitest'")
+check.call("development and test gems are left out", !has_dev_gem)
+
+# --- the container, restricted as in production -----------------------------------
+
+roster = Tempfile.create([ "roster", ".yml" ])
+roster.write({ "users" => [ USER ] }.to_yaml)
+roster.flush
+File.chmod(0o644, roster.path)
+port = TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
+limits = `bin/smoke --limits`.split.flat_map { |setting| [ "--env", setting ] }
+
+def start(port, *arguments)
+  run("docker", "run", "--detach", "--name", NAME, "--publish", "127.0.0.1:#{port}:80", *arguments, IMAGE)
+end
+
+# Docker accepts connections on a published port whether or not anything inside
+# is listening, so an unanswered request has to be given up on.
+def up?(port)
+  Net::HTTP.start("127.0.0.1", port, open_timeout: 1, read_timeout: 2) { |http| http.get("/up").code == "200" }
+rescue SystemCallError, IOError, Timeout::Error
+  false
+end
+
+def wait_until_up(port, seconds)
+  (seconds * 4).times do
+    return true if up?(port)
+
+    sleep 0.25
+  end
+  false
+end
+
+begin
+  # First, the boot check: tokens for someone who is not on the roster.
+  start(port, *restrictions, *settings, "--env", "S2M_USERS=#{USER}:#{TOKEN},m4q9zt2rv8nb:x",
+    "--volume", "#{roster.path}:/app/config/users.yml:ro")
+  refused = !wait_until_up(port, 5)
+  logs, = run("docker", "logs", NAME)
+  check.call("tokens that do not match the roster stop the app from serving", refused && logs.include?("m4q9zt2rv8nb"),
+    logs.lines.last(2).join.strip)
+  run("docker", "rm", "--force", NAME)
+
+  output, started = start(port, *restrictions, *settings, *limits, "--env", "S2M_USERS=#{USER}:#{TOKEN}",
+    "--volume", "#{roster.path}:/app/config/users.yml:ro")
+  abort "docker run failed:\n#{output}" unless started
+
+  up = wait_until_up(port, 20)
+  check.call("the restricted container boots and answers /up", up)
+  if up
+    puts "\nrunning bin/smoke against the container…"
+    passed = system({ "SMOKE_LIMITS" => "1" }, "bin/smoke", "http://127.0.0.1:#{port}", USER, TOKEN)
+    puts
+    check.call("bin/smoke passes against the container", passed)
+
+    began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    run("docker", "stop", NAME)
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - began
+    check.call("the container stops promptly when asked", took < 8, "#{took.round(1)}s")
+  end
+
+  logs, = run("docker", "logs", NAME)
+  problems = logs.lines.grep(/Read-only file system|Permission denied|Operation not permitted|\[ERROR\]/)
+  check.call("nothing in the log about a missing permission or an error", problems.empty?, problems.first(3).join.strip)
+  puts logs.lines.last(15).join unless failures.zero?
+ensure
+  run("docker", "rm", "--force", NAME)
+end
+
+puts failures.zero? ? "\nall checks passed" : "\n#{failures} check(s) FAILED"
+exit(failures.zero? ? 0 : 1)

@@ -12,7 +12,13 @@ FROM docker.io/library/ruby:4.0.10-slim AS base
 WORKDIR /app
 
 # jemalloc, preloaded (LD_PRELOAD below) in place of glibc’s malloc for this
-# long-running process. Its effect on this app’s memory has not been measured.
+# long-running process. How it compares with glibc’s has not been measured.
+#
+# MALLOC_CONF (below) sets jemalloc’s two decay times for freed pages to zero.
+# It is there for the measured effect: in a local container under the
+# deploy.yml limits, with the budget full, refused bodies streaming in and 64
+# connections waiting to log in, the peak was 352–365MB with it and 423–481MB
+# without (the budget then 96MB). What it costs in CPU has not been measured.
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y libjemalloc2 && \
     ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so && \
@@ -22,7 +28,8 @@ ENV RACK_ENV="production" \
     BUNDLE_DEPLOYMENT="1" \
     BUNDLE_PATH="/usr/local/bundle" \
     BUNDLE_WITHOUT="development:test" \
-    LD_PRELOAD="/usr/local/lib/libjemalloc.so"
+    LD_PRELOAD="/usr/local/lib/libjemalloc.so" \
+    MALLOC_CONF="dirty_decay_ms:0,muzzy_decay_ms:0"
 
 # Throw-away build stage to keep native-extension toolchains out of the final image
 FROM base AS build

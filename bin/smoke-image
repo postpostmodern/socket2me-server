@@ -33,6 +33,11 @@ IMAGE = "socket2me:smoke"
 NAME = "socket2me-smoke-#{Process.pid}".freeze
 USER = "k7x2pq9wz3ma"
 TOKEN = "image-#{rand(36**12).to_s(36)}".freeze
+# bin/smoke’s second user (its OTHER_USER), for the checks that need two.
+OTHER_USER = "m4q9zt2rv8nb"
+OTHER_TOKEN = "image-#{rand(36**12).to_s(36)}".freeze
+# On no roster: its token must stop the app from serving.
+STRANGER = "x7c4vb8nq2rd"
 
 def run(*command)
   output, status = Open3.capture2e(*command)
@@ -85,7 +90,7 @@ check.call("development and test gems are left out", !has_dev_gem)
 # --- the container, restricted as in production -----------------------------------
 
 roster = Tempfile.create(["roster", ".yml"])
-roster.write({ "users" => [USER] }.to_yaml)
+roster.write({ "users" => [USER, OTHER_USER] }.to_yaml)
 roster.flush
 File.chmod(0o644, roster.path)
 port = TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
@@ -114,15 +119,16 @@ end
 
 begin
   # First, the boot check: tokens for someone who is not on the roster.
-  start(port, *restrictions, *settings, "--env", "S2M_USERS=#{USER}:#{TOKEN},m4q9zt2rv8nb:x",
+  start(port, *restrictions, *settings, "--env", "S2M_USERS=#{USER}:#{TOKEN},#{OTHER_USER}:x,#{STRANGER}:x",
         "--volume", "#{roster.path}:/app/config/users.yml:ro")
   refused = !wait_until_up(port, 5)
   logs, = run("docker", "logs", NAME)
-  check.call("tokens that do not match the roster stop the app from serving", refused && logs.include?("m4q9zt2rv8nb"),
+  check.call("tokens that do not match the roster stop the app from serving", refused && logs.include?(STRANGER),
              logs.lines.last(2).join.strip)
   run("docker", "rm", "--force", NAME)
 
-  output, started = start(port, *restrictions, *settings, *limits, "--env", "S2M_USERS=#{USER}:#{TOKEN}",
+  output, started = start(port, *restrictions, *settings, *limits,
+                          "--env", "S2M_USERS=#{USER}:#{TOKEN},#{OTHER_USER}:#{OTHER_TOKEN}",
                           "--volume", "#{roster.path}:/app/config/users.yml:ro")
   abort "docker run failed:\n#{output}" unless started
 
@@ -130,7 +136,7 @@ begin
   check.call("the restricted container boots and answers /up", up)
   if up
     puts "\nrunning bin/smoke against the container…"
-    passed = system({ "SMOKE_LIMITS" => "1" }, "bin/smoke", "http://127.0.0.1:#{port}", USER, TOKEN)
+    passed = system({ "SMOKE_LIMITS" => "1" }, "bin/smoke", "http://127.0.0.1:#{port}", USER, TOKEN, OTHER_TOKEN)
     puts
     check.call("bin/smoke passes against the container", passed)
 

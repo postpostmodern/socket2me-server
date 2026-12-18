@@ -95,8 +95,8 @@ class AppTest < Minitest::Test
   # A body that cannot fit in a tunnel’s share, or a share that cannot fit in
   # the budget, could be admitted and never held.
   def test_boot_fails_on_memory_limits_that_do_not_nest
-    [{ "S2M_MAX_BODY" => (49 * MB).to_s }, { "S2M_MAX_RESPONSE" => (49 * MB).to_s },
-     { "S2M_MAX_TUNNEL_BYTES" => (97 * MB).to_s }].each do |settings|
+    [{ "S2M_MAX_BODY" => (17 * MB).to_s }, { "S2M_MAX_RESPONSE" => (17 * MB).to_s },
+     { "S2M_MAX_TUNNEL_BYTES" => (65 * MB).to_s }].each do |settings|
       settings.each { |key, value| ENV[key] = value }
       assert_raises(ArgumentError, settings.inspect) { Socket2Me::App.new }
       settings.each_key { |key| ENV.delete(key) }
@@ -776,6 +776,28 @@ class AppTest < Minitest::Test
       status, = @app.call(env)
       assert_equal 503, status
       assert_empty seen
+    end
+  end
+
+  # A caller who gives up part-way through an upload is an ordinary event,
+  # not an error, and gives back the room claimed for the body.
+  def test_an_upload_abandoned_part_way_is_logged_as_information
+    Tempfile.create("log") do |log|
+      ENV["LOG_FILE"] = log.path
+      app = Socket2Me::App.new
+      with_tunnel(app: app) do |seen, tunnel|
+        env = env_for("/x", method: "POST", input: "x" * 1000)
+        env["rack.input"] = HookedInput.new(env["rack.input"]) do
+          raise EOFError, "Stream finished before reading enough data!"
+        end
+        status, = app.call(env)
+        assert_equal 400, status
+        assert_empty seen
+        assert_equal [0, 0, 0], [tunnel.in_flight, tunnel.held_bytes, budget(app).held]
+      end
+      lines = File.read(log.path)
+      assert_match(/\[INFO\] caller went away during a request body \(EOFError\)/, lines)
+      refute_match(/\[ERROR\]/, lines)
     end
   end
 

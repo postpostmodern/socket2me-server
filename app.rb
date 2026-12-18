@@ -91,13 +91,13 @@ module Socket2Me
       # tunnel’s share. Bodies are the only large things the server holds, and
       # the container’s memory limit in config/deploy.yml assumes these
       # defaults.
-      @budget = Budget.new(Integer(ENV.fetch("S2M_MAX_HELD_BYTES", 96 * MB)))
+      @budget = Budget.new(Integer(ENV.fetch("S2M_MAX_HELD_BYTES", 64 * MB)))
       @max_body_bytes = Integer(ENV.fetch("S2M_MAX_BODY", 10 * MB))
       @tunnel_limits = Tunnel::Limits.new(
         envelope_bytes: Wire::ENVELOPE_BYTES,
         body_bytes: Integer(ENV.fetch("S2M_MAX_RESPONSE", 16 * MB)),
         in_flight: Integer(ENV.fetch("S2M_MAX_IN_FLIGHT", 64)),
-        held_bytes: Integer(ENV.fetch("S2M_MAX_TUNNEL_BYTES", 48 * MB))
+        held_bytes: Integer(ENV.fetch("S2M_MAX_TUNNEL_BYTES", 16 * MB))
       )
       check_memory_limits
       # A request that finds its tunnel or the budget full waits this long for
@@ -417,6 +417,12 @@ module Socket2Me
       response = @broker.await_response(id, @response_timeout)
       leave_compression_to_the_local_app(req)
       answer(response, host, hold)
+    rescue IOError, SystemCallError => e
+      # Reading the body is the only thing here that talks to the caller, so
+      # this is the caller going away before sending all of it: an upload
+      # given up, or a dropped link. Nothing went wrong on this side.
+      logger.info "caller went away during a request body (#{e.class})"
+      json_error(400, "Request body incomplete")
     end
 
     # Falcon’s ContentEncoding middleware gzips a response itself when the

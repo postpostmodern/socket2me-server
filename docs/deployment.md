@@ -135,8 +135,8 @@ counted from before it is read until it has been written out:
 
 | Setting | Default | Bounds |
 |---|---|---|
-| `S2M_MAX_HELD_BYTES` | 96MB | body bytes held across all tunnels: the budget |
-| `S2M_MAX_TUNNEL_BYTES` | 48MB | one tunnel’s share of it |
+| `S2M_MAX_HELD_BYTES` | 64MB | body bytes held across all tunnels: the budget |
+| `S2M_MAX_TUNNEL_BYTES` | 16MB | one tunnel’s share of it |
 | `S2M_MAX_IN_FLIGHT` | 64 | requests one tunnel may have open, each until its response has been written to the caller; as many again may wait for a place |
 | `S2M_MAX_BODY` | 10MB | one request body |
 | `S2M_MAX_RESPONSE` | 16MB | one response body |
@@ -149,11 +149,17 @@ counted from before it is read until it has been written out:
 - The app will not boot unless `S2M_MAX_BODY` and `S2M_MAX_RESPONSE` each fit in
   `S2M_MAX_TUNNEL_BYTES`, and that fits in `S2M_MAX_HELD_BYTES`.
 
-**The container’s ceiling is 512MB** (`memory` in `config/deploy.yml`, with no swap). The app
-uses about 55MB idle, and roughly 3½ bytes more for each body byte it holds, garbage included
-(figures from a local Docker, not the host). A full budget would therefore need about 400MB. The
-budget is what bounds the app; the ceiling protects the other apps if that ever fails. Raise or lower `S2M_MAX_HELD_BYTES`
-and the ceiling together, and change the ceiling only from figures taken on the host:
+**The container’s ceiling is 512MB** (`memory` in `config/deploy.yml`, with no swap). Measured
+in a local container under those limits (not on the host): the app uses about 65–70MB idle,
+and about 2.2 bytes more for each body byte it holds (the full 64MB budget held peaked at
+207MB). Bodies that are refused and read to be thrown away, and ordinary traffic, add memory
+the budget does not count: with the budget full, 80 refused 16MB responses streaming in, a
+fifth user’s steady traffic and 64 connections waiting to log in, the peak was 315–399MB
+over five runs. The image sets `MALLOC_CONF` for jemalloc (see the `Dockerfile`), which
+lowered those peaks. A full budget also turns away every other user’s bodies until room comes
+back; four users at their full share are enough. The budget is what bounds the app; the ceiling
+protects the other apps if that ever fails. Raise or lower `S2M_MAX_HELD_BYTES` and the
+ceiling together, and change the ceiling only from figures taken on the host:
 
 ```bash
 bin/kamal app exec --reuse "cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events"

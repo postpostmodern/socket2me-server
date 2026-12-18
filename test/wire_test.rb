@@ -221,6 +221,19 @@ class WireTest < Minitest::Test
     assert_equal %w[b ok], [envelope["id"], body]
   end
 
+  # A body can be let go part-way: what arrived is dropped, the rest is read
+  # and thrown away, and that message never comes back.
+  def test_a_body_dropped_part_way_is_thrown_away
+    connection = Connection.new.text("type" => "response", "id" => "a", "body_bytes" => 6)
+    connection.binary("abc").text("type" => "ping", "id" => "p").binary("def")
+    connection.text("type" => "response", "id" => "b", "body_bytes" => 2).binary("ok")
+    reader = reader(connection)
+    assert_equal "ping", reader.read.first["type"]
+    reader.drop_body
+    envelope, body = reader.read
+    assert_equal %w[b ok], [envelope["id"], body]
+  end
+
   def test_an_accepted_body_is_returned
     connection = Connection.new.text("type" => "response", "body_bytes" => 2).binary("ok")
     assert_equal "ok", reader(connection).read { true }.last

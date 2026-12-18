@@ -54,7 +54,7 @@ module Socket2Me
     PRE_AUTH_MESSAGE_BYTES = 4096
 
     # What `deliver_response` is given when a response body was announced and
-    # there was no room to hold it.
+    # there was no room to hold it: a 502, as the local app has already run.
     NO_ROOM = :no_room
 
     # Response headers a tunnel client may not set. The hop-by-hop ones describe
@@ -105,11 +105,12 @@ module Socket2Me
       @queue_seconds = Float(ENV.fetch("S2M_QUEUE_SECONDS", 5))
 
       # How long an upgraded socket has to send a valid `ready`/auth message
-      # before we drop it, and how many may be trying at once. Together they
-      # bound what peers that never log in can cost.
+      # before we drop it, and how many may be waiting to at once. Together
+      # they bound what peers that never log in can cost. The fibers of those
+      # waiting, oldest first.
       @auth_timeout = Float(ENV.fetch("S2M_AUTH_TIMEOUT", 10))
       @max_pending_logins = Integer(ENV.fetch("S2M_MAX_PENDING_LOGINS", 64))
-      @pending_logins = 0
+      @pending_logins = {}
 
       # The server pings each client this often, and drops one that has
       # stopped answering for the liveness period (see Tunnel#start). A client
@@ -214,9 +215,6 @@ module Socket2Me
 
     def handle_websocket(env)
       return json_error(426, "upgrade required") unless Async::WebSocket::Adapters::Rack.websocket?(env)
-      # Each peer that has not logged in yet holds a socket and its buffers.
-      # Past the cap, new ones are turned away before the upgrade.
-      return json_error(503, "Too many connections logging in") if @pending_logins >= @max_pending_logins
 
       # `extensions: nil` turns off permessage-deflate. With compression on, the
       # size caps would count compressed bytes, and a few kilobytes on the wire
@@ -277,12 +275,22 @@ module Socket2Me
       logger.info "websocket closed for user=#{username}"
     end
 
-    # Counts a peer as logging in while the block runs.
+    # Counts a peer as logging in while the block runs. Each one holds a
+    # socket and its buffers, so their number is capped; at the cap, the one
+    # that has waited longest is closed to make room. A real client logs in
+    # within moments of connecting, so it is never the oldest for long, and
+    # peers that connect and say nothing cannot keep it out.
     def logging_in
-      @pending_logins += 1
+      task = Async::Task.current
+      if @pending_logins.size >= @max_pending_logins
+        oldest, = @pending_logins.shift
+        logger.info "closing the connection that has waited longest to log in (#{@max_pending_logins} waiting)"
+        oldest.cancel
+      end
+      @pending_logins[task] = true
       yield
     ensure
-      @pending_logins -= 1
+      @pending_logins.delete(task)
     end
 
     # Waits for the client’s `ready` message, bounded by the auth deadline so an
@@ -344,7 +352,7 @@ module Socket2Me
     # A response has announced a body. It is held only if a request on this
     # tunnel is still waiting for it and there is room in the tunnel’s share
     # and the budget; returns that request’s Hold, with the bytes added. If
-    # there is no room the request gets a 503 straight away, and the body is
+    # there is no room the request gets a 502 straight away, and the body is
     # read and thrown away.
     def hold_for(envelope, tunnel)
       return nil unless envelope["type"] == "response"
@@ -377,43 +385,33 @@ module Socket2Me
       declared = req.content_length&.to_i
       return too_large if declared && declared > @max_body_bytes
 
-      # Room is claimed before a byte of the body is read: for the declared
-      # length, or for the largest body allowed when there is none (corrected
-      # once the body is in). Under Falcon a request without a body has no
-      # input at all.
-      input = req.body
-      hold = tunnel.admit(input ? declared || @max_body_bytes : 0, within: @queue_seconds)
+      # Room is claimed before a byte of the body is read: for the envelope
+      # and the declared length, or the largest body allowed when there is
+      # none (both corrected once the body is in). Under Falcon a request
+      # without a body has no input at all.
+      id = SecureRandom.uuid
+      body_room = req.body ? declared || @max_body_bytes : 0
+      envelope_room = request_envelope(id, req, body_room).bytesize
+      return json_error(431, "Request headers too large") if envelope_room > Wire::REQUEST_ENVELOPE_BYTES
+
+      hold = tunnel.admit(body_room + envelope_room, within: @queue_seconds)
       return tunnel.closed? ? no_client : busy unless hold
 
       begin
-        relay(req, host, tunnel, hold)
+        relay(id, req, host, tunnel, hold)
       ensure
         tunnel.withdraw(hold)
         hold.release
       end
     end
 
-    # Reads the body, sends the request down the tunnel and waits for the
-    # answer. A caller who gives up while the request is still queued takes it
-    # back with them (see the ensure above): it is never sent.
-    def relay(req, host, tunnel, hold)
-      body = read_body(req.body, req.content_length&.to_i)
-      return too_large unless body
+    # Sends the request down the tunnel and waits for the answer. A caller who
+    # gives up while the request is still queued takes it back with them (see
+    # the ensure above): it is never sent.
+    def relay(id, req, host, tunnel, hold)
+      refusal = send_down(id, req, tunnel, hold)
+      return refusal if refusal
 
-      hold.shrink_to(body.bytesize)
-
-      # Reading the body waits on the network, and the client may have dropped
-      # or been replaced in the meantime. Nothing from here to `send_request`
-      # waits, so the request cannot be handed to a tunnel that has already
-      # been torn down.
-      return no_client unless @registry.get(tunnel.username).equal?(tunnel)
-
-      id = SecureRandom.uuid
-      envelope = request_envelope(id, req, body)
-      return json_error(431, "Request headers too large") if envelope.bytesize > Wire::REQUEST_ENVELOPE_BYTES
-
-      @broker.register(id, tunnel, hold)
-      tunnel.send_request(envelope, body, hold)
       response = @broker.await_response(id, @response_timeout)
       leave_compression_to_the_local_app(req)
       answer(response, host, hold)
@@ -423,6 +421,28 @@ module Socket2Me
       # given up, or a dropped link. Nothing went wrong on this side.
       logger.info "caller went away during a request body (#{e.class})"
       json_error(400, "Request body incomplete")
+    end
+
+    # Reads the body and queues the request for the tunnel’s writer. Returns
+    # nil, or the response for a request that cannot be sent. A method of its
+    # own so that nothing here keeps the body once the writer has it: its
+    # bytes stop being counted as soon as the writer has sent them.
+    def send_down(id, req, tunnel, hold)
+      body = read_body(req.body, req.content_length&.to_i)
+      return too_large unless body
+
+      envelope = request_envelope(id, req, body.bytesize)
+      hold.shrink_to(body.bytesize + envelope.bytesize)
+
+      # Reading the body waits on the network, and the client may have dropped
+      # or been replaced in the meantime. Nothing from here to `send_request`
+      # waits, so the request cannot be handed to a tunnel that has already
+      # been torn down.
+      return no_client unless @registry.get(tunnel.username).equal?(tunnel)
+
+      @broker.register(id, tunnel, hold)
+      tunnel.send_request(envelope, body, hold)
+      nil
     end
 
     # Falcon’s ContentEncoding middleware gzips a response itself when the
@@ -444,7 +464,9 @@ module Socket2Me
       when RequestBroker::DISCONNECTED
         json_error(502, "Client disconnected")
       when NO_ROOM
-        busy
+        # The local app has already run the request, so the caller must not
+        # be invited to retry it.
+        json_error(502, "No room to hold the response")
       else
         client_response(*response, host, hold)
       end
@@ -488,7 +510,7 @@ module Socket2Me
 
     # The JSON half of a request message. Paths and header values are bytes, so
     # they go through Wire.text; the body travels separately.
-    def request_envelope(id, req, body)
+    def request_envelope(id, req, body_bytes)
       JSON.dump(
         type: "request",
         id: id,
@@ -496,7 +518,7 @@ module Socket2Me
         path: Wire.text(req.fullpath),
         headers: request_headers(req.env),
         remote_addr: caller_address(req),
-        body_bytes: body.bytesize
+        body_bytes: body_bytes
       )
     end
 
@@ -631,9 +653,10 @@ module Socket2Me
       json_error(503, "No active socket2me client for user")
     end
 
-    # There was no room for the request or its response in time: the client
-    # already has as much outstanding as it is allowed, or the server is
-    # holding all the bodies it can.
+    # There was no room for the request in time: the client already has as
+    # much outstanding as it is allowed, or the server is holding all the
+    # bodies it can. Nothing has been sent to the local app, so the caller may
+    # try again.
     def busy
       status, headers, body = json_error(503, "Tunnel busy")
       [status, headers.merge("retry-after" => "1"), body]

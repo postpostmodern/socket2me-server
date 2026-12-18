@@ -139,6 +139,11 @@ module Socket2Me
     # passes a callable that queues {"type":"ack","bytes":total}; it is
     # called from inside `read`, so it should only queue, not wait.
     #
+    # `drop_body` throws away the body arriving now: what has arrived so far
+    # is let go at once, and the rest is read and thrown away as it comes, so
+    # that message is never returned. It may be called from another fiber
+    # while `read` waits. It does nothing when no body is arriving.
+    #
     # `last_read_at` is the clock reading when anything at all last arrived,
     # a chunk included.
     class Reader
@@ -181,6 +186,10 @@ module Socket2Me
             start_body(envelope, size, accept.nil? || accept.call(envelope))
           end
         end
+      end
+
+      def drop_body
+        @body = nil
       end
 
       private

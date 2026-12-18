@@ -159,18 +159,23 @@ class AppTest < Minitest::Test
     end
   end
 
-  # Peers that have upgraded and not logged in yet are counted; past the cap
-  # the upgrade itself is refused, and the count goes down as they finish.
-  def test_connections_waiting_to_log_in_are_capped
-    ENV["S2M_MAX_PENDING_LOGINS"] = "1"
+  # Peers that have upgraded and not logged in yet are capped. At the cap the
+  # one that has waited longest is closed and the newcomer let in, so peers
+  # that connect and say nothing cannot keep a real client out.
+  def test_at_the_login_cap_the_longest_waiting_connection_makes_room
+    ENV["S2M_MAX_PENDING_LOGINS"] = "2"
     app = Socket2Me::App.new
-    upgrade = { "HTTP_UPGRADE" => "websocket", "HTTP_CONNECTION" => "Upgrade" }
-    with_client(app: app) do |connection|
-      status, = app.call(env_for("/ws", **upgrade))
-      assert_equal 503, status
-      login(connection)
-      status, = app.call(env_for("/ws", **upgrade))
-      refute_equal 503, status
+    bounded do |task|
+      silent = 2.times.map do
+        connection = FakeConnection.new
+        task.async { app.send(:serve_client, connection) }.tap { sleep 0.001 }
+      end
+      newcomer = FakeConnection.new
+      task.async { app.send(:serve_client, newcomer) }
+      assert_equal({ "type" => "ready", "ok" => true, "protocol" => 2 }, login(newcomer))
+      assert silent.first.finished?, "the longest-waiting connection was left open"
+      refute silent.last.finished?, "a newer waiting connection was closed"
+      assert registry(app).get(USER)
     end
   end
 
@@ -528,16 +533,61 @@ class AppTest < Minitest::Test
 
   # Without a declared length the most a body may be is claimed, and given
   # back down to the real size once it is read.
+  # The claim covers the envelope as well as the body. With a 1.2MB body
+  # stuck behind the window (the client never acknowledges), the next
+  # request stays queued, so what is counted for it is its real size.
   def test_room_for_a_body_of_unknown_length_is_corrected_once_it_is_read
-    with_tunnel(reply: nil) do |_seen, tunnel|
+    with_client do |connection|
+      login(connection)
+      tunnel = registry.get(USER)
+      Async { @app.call(env_for("/stuck", method: "POST", input: "s" * 1_200_000)) }
+      connection.next_frame(:text)
+      sleep 0.05
+      before = tunnel.held_bytes
       env = env_for("/upload", method: "POST", input: "x" * 1000)
       env.delete("CONTENT_LENGTH")
       claimed = []
-      env["rack.input"] = HookedInput.new(env["rack.input"]) { claimed << tunnel.held_bytes }
+      env["rack.input"] = HookedInput.new(env["rack.input"]) { claimed << (tunnel.held_bytes - before) }
       Async { @app.call(env) }
-      sleep 0.01
-      assert_equal [10 * MB], claimed
-      assert_equal 1000, tunnel.held_bytes
+      sleep 0.05
+      assert_operator claimed.first, :>, 10 * MB
+      assert_operator claimed.first, :<, (10 * MB) + Socket2Me::Wire::REQUEST_ENVELOPE_BYTES
+      assert_operator tunnel.held_bytes - before, :<, 1000 + 2000, "the claim was not corrected once the body was in"
+    end
+  end
+
+  # The envelope is counted with the request: headers too large for the
+  # tunnel’s share never get in.
+  def test_the_envelope_counts_against_the_room_for_a_request
+    ENV["S2M_MAX_BODY"] = "1000"
+    ENV["S2M_MAX_RESPONSE"] = "1000"
+    ENV["S2M_MAX_TUNNEL_BYTES"] = "100000"
+    ENV["S2M_MAX_HELD_BYTES"] = "100000"
+    ENV["S2M_QUEUE_SECONDS"] = "0.05"
+    app = Socket2Me::App.new
+    with_tunnel(app: app) do |seen|
+      status, = app.call(env_for("/x", "HTTP_X_BIG" => "x" * 150_000))
+      assert_equal 503, status
+      assert_empty seen
+      assert_equal 200, app.call(env_for("/x", "HTTP_X_SMALL" => "x" * 50_000)).first
+    end
+  end
+
+  # A request’s own bytes are given back once the writer has sent them, so a
+  # lone request needs room for the larger of its body and its response, not
+  # both: here 600,000 + 900,000 bytes against a share of 1,000,000.
+  def test_a_lone_upload_needs_room_for_its_body_or_its_response_not_both
+    ENV["S2M_MAX_BODY"] = "600000"
+    ENV["S2M_MAX_RESPONSE"] = "900000"
+    ENV["S2M_MAX_TUNNEL_BYTES"] = "1000000"
+    ENV["S2M_MAX_HELD_BYTES"] = "1000000"
+    app = Socket2Me::App.new
+    with_tunnel(app: app, reply: { "body" => "r" * 900_000 }) do |_seen, tunnel|
+      status, _headers, body = app.call(env_for("/upload", method: "POST", input: "u" * 600_000))
+      assert_equal 200, status
+      assert_equal 900_000, body.to_enum.sum(&:bytesize)
+      body.close
+      assert_equal [0, 0], [tunnel.held_bytes, tunnel.in_flight]
     end
   end
 
@@ -563,8 +613,10 @@ class AppTest < Minitest::Test
     app = Socket2Me::App.new
     with_tunnel(app: app, reply: { "body" => "x" * 2 * MB }) do |_seen, tunnel|
       budget(app).take(49 * MB)
-      status, headers, = app.call(env_for("/big"))
-      assert_equal [503, "1"], [status, headers["retry-after"]]
+      status, headers, body = app.call(env_for("/big"))
+      # A 502 and no invitation to retry: the local app has already run.
+      assert_equal [502, nil], [status, headers["retry-after"]]
+      assert_equal({ "error" => "No room to hold the response" }, JSON.parse(body.first))
       budget(app).give(49 * MB)
       status, = app.call(env_for("/big"))
       assert_equal 200, status
@@ -582,6 +634,28 @@ class AppTest < Minitest::Test
       assert_equal "pong", connection.next_message.first["type"]
       assert_equal 0, budget.held
       assert registry.get(USER)
+    end
+  end
+
+  # The caller gives up while the response body is still arriving: its bytes
+  # are given back at once, the rest is thrown away as it comes, and the
+  # tunnel carries on.
+  def test_a_response_body_still_arriving_when_the_request_ends_is_let_go
+    app = Socket2Me::App.new(response_timeout: 0.05)
+    with_client(app: app) do |connection|
+      login(connection)
+      Async do
+        request, = connection.next_message
+        connection.deliver({ "type" => "response", "id" => request["id"], "status" => 200, "body_bytes" => 6 })
+        connection.deliver_binary("abc")
+      end
+      status, = app.call(env_for("/slow"))
+      assert_equal 504, status
+      assert_equal 0, budget(app).held
+      connection.deliver_binary("def")
+      connection.deliver({ "type" => "ping", "id" => "p" })
+      assert_equal "pong", connection.next_message.first["type"]
+      assert registry(app).get(USER)
     end
   end
 

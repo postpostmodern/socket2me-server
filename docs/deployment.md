@@ -130,8 +130,10 @@ everyone who has not updated their client: tell them first.
 
 ## Memory
 
-The bodies of requests and responses are the only large things the app holds. Each is
-counted from before it is read until it has been written out:
+The bodies of requests and responses are the only large things the app holds. A request’s
+envelope and body are counted from before the body is read until they have been sent down the
+tunnel; a response body from when the client announces it until it has been written to the
+caller:
 
 | Setting | Default | Bounds |
 |---|---|---|
@@ -141,11 +143,14 @@ counted from before it is read until it has been written out:
 | `S2M_MAX_BODY` | 10MB | one request body |
 | `S2M_MAX_RESPONSE` | 16MB | one response body |
 
-- A request claims room before its body is read: its `Content-Length`, or `S2M_MAX_BODY` when
-  it has none (corrected once read). With no room, it waits up to `S2M_QUEUE_SECONDS` (5),
-  then gets a 503 with `retry-after`.
+- A request claims room before its body is read: its envelope, and its `Content-Length` or
+  `S2M_MAX_BODY` when it has none (corrected once read). With no room, it waits up to
+  `S2M_QUEUE_SECONDS` (5), then gets a 503 with `retry-after`. Once sent, its bytes are given
+  back, so a request needs room for the larger of its body and its response, not both.
 - A response body is counted once the client announces it. With no room, that caller gets a
-  503 at once, and the body is read and thrown away.
+  502 at once, with no `retry-after`, since the local app has already run; the body is read
+  and thrown away. If the request ends (a 504, or the caller gone) while its response body is
+  still arriving, the body’s room is given back at once and the rest is thrown away.
 - The app will not boot unless `S2M_MAX_BODY` and `S2M_MAX_RESPONSE` each fit in
   `S2M_MAX_TUNNEL_BYTES`, and that fits in `S2M_MAX_HELD_BYTES`.
 
@@ -258,9 +263,9 @@ At most 50 new certificates per registered domain, and 5 per hostname, every 7 d
   |---|---|---|
   | `S2M_QUEUE_SECONDS` | 5 | How long a request waits for room before a 503. |
   | `S2M_AUTH_TIMEOUT` | 10 | Seconds a new connection has to log in. |
-  | `S2M_MAX_PENDING_LOGINS` | 64 | Connections that may be logging in at once; past it, a 503. |
+  | `S2M_MAX_PENDING_LOGINS` | 64 | Connections that may be waiting to log in at once; past it, the one that has waited longest is closed. |
   | `S2M_PING_SECONDS` | 15 | How often the server pings each client. |
-  | `S2M_LIVENESS_SECONDS` | 45 | A client is dropped when, for this long, nothing has arrived from it, its ping has gone unanswered, or the server has been held up waiting for it to acknowledge request-body bytes. |
+  | `S2M_LIVENESS_SECONDS` | 45 | A client is dropped when, for this long, nothing has arrived from it, its ping has had neither a pong nor any ack progress, or the server has been held up waiting for it to acknowledge request-body bytes. |
   | `S2M_LOG_LEVEL` | `info` | Logger level. |
 
 ## Known limits

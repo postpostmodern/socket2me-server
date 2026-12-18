@@ -47,21 +47,27 @@ module Socket2Me
     Outgoing = Data.define(:envelope, :body, :hold)
 
     # One request’s claim on its tunnel: a place among the requests in flight,
-    # and the body bytes held for it (its request body, and its response body
-    # once one is announced), counted against the tunnel’s share and the
-    # server’s budget.
+    # and the bytes held for it, counted against the tunnel’s share and the
+    # server’s budget. Those are the request’s own bytes (its envelope and
+    # body), until the writer has sent them or the request was taken back
+    # unsent, and its response body once that is announced.
     #
-    # Whoever is using those bytes holds on to it: the request’s own fiber (or
+    # Whoever is using the request holds on to it: the request’s own fiber (or
     # the Rack body it hands the response to), the writer while it sends the
-    # request body, and the reader while the response body arrives. The place
-    # and the bytes are given back when the last of them lets go.
+    # request body, and the reader while the response body arrives. The place,
+    # and whatever bytes are still counted, are given back when the last of
+    # them lets go.
     class Hold
-      attr_reader :bytes
-
       def initialize(tunnel, bytes)
         @tunnel = tunnel
-        @bytes = bytes
+        @request_bytes = bytes
+        @response_bytes = 0
         @holders = 1
+      end
+
+      # Every byte still counted for this request.
+      def bytes
+        @request_bytes + @response_bytes
       end
 
       def retain
@@ -74,20 +80,28 @@ module Socket2Me
         @tunnel.finish(self) if @holders.zero?
       end
 
-      # Counts `more` bytes as well, if the tunnel and the budget have room.
-      # Never waits. Returns whether they were taken.
+      # Counts a response body of `more` bytes as well, if the tunnel and the
+      # budget have room. Never waits. Returns whether they were taken.
       def add?(more)
         return false unless @tunnel.room_for?(more)
 
         @tunnel.take(more)
-        @bytes += more
+        @response_bytes += more
         true
       end
 
-      # Gives back what was reserved and turned out not to be needed.
+      # Gives back what was reserved for the request and turned out not to be
+      # needed.
       def shrink_to(bytes)
-        @tunnel.give(@bytes - bytes)
-        @bytes = bytes
+        @tunnel.give(@request_bytes - bytes)
+        @request_bytes = bytes
+      end
+
+      # Gives back the request’s own bytes: the writer has sent them, or the
+      # request was taken back before it was sent.
+      def request_sent
+        @tunnel.give(@request_bytes)
+        @request_bytes = 0
       end
     end
 
@@ -138,8 +152,8 @@ module Socket2Me
     #
     # The watch pings every `ping_every` seconds and drops the client when, for
     # longer than `drop_after` seconds, nothing at all has arrived from it, or
-    # its last ping has gone unanswered, or the window has been closed with no
-    # ack. A client that cannot keep up with one of those for that long is
+    # its last ping has had neither a pong nor any ack progress, or the window
+    # has been closed with no ack. A client that cannot keep up with one of those for that long is
     # not reading what we send, and every request sent to it would wait for
     # nothing.
     def start(task, ping_every:, drop_after:)
@@ -214,11 +228,19 @@ module Socket2Me
       wake_writer
     end
 
-    # Takes back a request that is still waiting in the queue, so it is never
-    # sent. Once the writer has started on it, it is sent in full: a body cannot
-    # stop part-way.
+    # The request behind `hold` has ended (answered, timed out, or its caller
+    # gone). If it is still waiting in the queue it is taken back and never
+    # sent; once the writer has started on it, it is sent in full, as a body
+    # cannot stop part-way. If its response body is still arriving, the rest
+    # of that body is thrown away as it comes, and the reader lets go of the
+    # Hold at once.
     def withdraw(hold)
-      @requests.reject! { |outgoing| outgoing.hold.equal?(hold) }
+      hold.request_sent if @requests.reject! { |outgoing| outgoing.hold.equal?(hold) }
+      return unless @arriving.equal?(hold)
+
+      @reader.drop_body
+      @arriving = nil
+      hold.release
     end
 
     # Tells the client why, then drops the connection once that has gone out.
@@ -231,9 +253,9 @@ module Socket2Me
 
     # --- what the requests in flight hold ----------------------------------------
 
-    # Waits up to `within` seconds for room for one more request whose body is
-    # `bytes` long: a place among the requests in flight, and room for the
-    # bytes in this tunnel’s share and in the budget. Returns a Hold, or nil
+    # Waits up to `within` seconds for room for one more request whose
+    # envelope and body come to `bytes`: a place among the requests in
+    # flight, and room for the bytes in this tunnel’s share and in the budget. Returns a Hold, or nil
     # when there was no room in time, too many requests are already waiting,
     # or the tunnel closed meanwhile.
     def admit(bytes, within:)
@@ -289,7 +311,7 @@ module Socket2Me
       if now - @reader.last_read_at > drop_after
         "nothing has arrived from it for #{(now - @reader.last_read_at).round}s"
       elsif @ping_sent_at && now - @ping_sent_at > drop_after
-        "it has not answered a ping for #{(now - @ping_sent_at).round}s"
+        "it has neither answered a ping nor acknowledged anything for #{(now - @ping_sent_at).round}s"
       elsif @stalled_since && now - @stalled_since > drop_after
         "it has not acknowledged a request body for #{(now - @stalled_since).round}s"
       end
@@ -358,7 +380,7 @@ module Socket2Me
 
     def begin_request(outgoing)
       @connection.send_text(outgoing.envelope)
-      return if outgoing.body.empty?
+      return outgoing.hold.request_sent if outgoing.body.empty?
 
       @sending = outgoing
       @offset = 0
@@ -373,6 +395,7 @@ module Socket2Me
       @sent += size
       return if @offset < body.bytesize
 
+      @sending.hold.request_sent
       @sending.hold.release
       @sending = nil
     end
@@ -396,6 +419,10 @@ module Socket2Me
 
       @acked = bytes
       @stalled_since = nil
+      # Acks come from a client that is reading what we send. Its pong may be
+      # queued behind a body on a slow link, so progress here restarts the
+      # wait for it.
+      @ping_sent_at = @clock.call if @ping_sent_at
       wake_writer
     end
   end

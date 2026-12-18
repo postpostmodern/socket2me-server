@@ -58,9 +58,9 @@ and `.rubocop.yml` are the same as the client’s.
 | Status | When |
 |---|---|
 | 503 | No client is connected for that username. |
-| 503, `retry-after: 1` | The tunnel is busy: no room for the request within `S2M_QUEUE_SECONDS`, or no room to hold its response. |
+| 503, `retry-after: 1` | The tunnel is busy: no room for the request within `S2M_QUEUE_SECONDS`. Nothing was sent to the local app. |
 | 504 | The client did not answer within 30 seconds. |
-| 502 | The client disconnected with the request in flight, or its answer was not a valid response. |
+| 502 | The client disconnected with the request in flight, its answer was not a valid response, or there was no room to hold its response body (the local app has already run). |
 | 413 | The request body is larger than `S2M_MAX_BODY`. |
 | 431 | The request’s path and headers are too large to send to the client. |
 | 400 | An upgrade request for anything but `/ws`. |

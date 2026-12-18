@@ -56,18 +56,16 @@ MB = 1024 * 1024
 LIMITS = {
   "S2M_MAX_BODY" => "30000", "S2M_MAX_RESPONSE" => "1000000", "S2M_MAX_IN_FLIGHT" => "50",
   "S2M_MAX_TUNNEL_BYTES" => "1500000", "S2M_MAX_HELD_BYTES" => "2000000", "S2M_QUEUE_SECONDS" => "1",
-  "S2M_PING_SECONDS" => "1", "S2M_LIVENESS_SECONDS" => "3", "S2M_AUTH_TIMEOUT" => "3"
+  "S2M_PING_SECONDS" => "1", "S2M_LIVENESS_SECONDS" => "3", "S2M_AUTH_TIMEOUT" => "3",
+  "S2M_MAX_PENDING_LOGINS" => "4"
 }.freeze
-# The response the memory-budget check asks for. With 30 parked requests of
-# 30,000 bytes held for each of the two users (1.8MB in all), it fits in its
-# own tunnel’s 1.5MB share but not in the 2MB budget; with ten fewer parked,
-# it fits in both.
+# The response the memory-budget check asks for. With 30 unfinished uploads
+# of 30,000 bytes held for each of the two users (1.8MB in all), it fits in
+# its own tunnel’s 1.5MB share but not in the 2MB budget; with ten fewer, it
+# fits in both.
 BIG = 400_000
-# Requests to /park wait in the scripted client until the check releases them
-# one at a time; each one that reaches the client is counted in PARKED, and
-# each /big in BIGS. Queues, because the client answers in its own thread.
-PARKED = Thread::Queue.new
-RELEASE = Thread::Queue.new
+# Each /big the scripted client answers is counted here (a queue, because the
+# client answers in its own thread).
 BIGS = Thread::Queue.new
 
 if ARGV == ["--limits"]
@@ -137,7 +135,7 @@ def reply_for(request, body)
   when "/mirror"  then [200, {}, body.to_s]
   when "/text"    then [200, { "content-type" => ["text/html"] }, "<p>hello</p>" * 10_000]
   when "/big"     then BIGS.push(true) && [200, {}, "b" * BIG]
-  when "/park"    then PARKED.push(true) && RELEASE.pop && [200, {}, "parked"]
+  when "/million" then [200, {}, "m" * 1_000_000]
   when "/huge"    then [200, {}, "x" * 1_200_000]
   when "/slow"    then [200, {}, "s" * (Wire::CHUNK_BYTES * 10), 0.5]
   when "/hold"    then sleep(3) && [200, {}, "held"]
@@ -347,6 +345,20 @@ ensure
   socket.close unless socket.closed?
 end
 
+# Starts a POST that declares `size` bytes and sends none of them. The server
+# claims room for the body and waits for it, so the room stays claimed for as
+# long as the check likes; `finish_upload` sends the body and reads the answer.
+def unfinished_upload(base, host, size)
+  socket = TCPSocket.new(base.host, base.port)
+  socket.write("POST /hello HTTP/1.1\r\nHost: #{host}\r\nContent-Length: #{size}\r\nConnection: close\r\n\r\n")
+  [socket, size]
+end
+
+def finish_upload((socket, size))
+  socket.write("u" * size)
+  read_response(socket).first
+end
+
 # Waits until `queue` has had `count` items pushed, or `seconds` pass.
 def counted?(queue, count, seconds: 10)
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
@@ -492,6 +504,18 @@ if with_limits
              "#{farewell.inspect} after #{waited.round(1)}s")
   socket.close
 
+  # Four connections that say nothing fill the cap of four waiting to log in.
+  # A real client still gets in: the one that has waited longest is closed to
+  # make room, and the others are left alone.
+  silent = 4.times.map { raw_socket(base) }
+  connect(base, OTHER_USER, other_token)
+  _, oldest_closed = drain(silent.first, quiet: 1)
+  _, newest_closed = drain(silent.last, quiet: 0.2)
+  check.call("connections that never log in cannot keep a real client out", oldest_closed && !newest_closed,
+             "oldest closed: #{oldest_closed}, newest closed: #{newest_closed}")
+  silent.each(&:close)
+  call(base, "/vanish", host: "#{OTHER_USER}.socket2me.dev")
+
   # A body without a declared length is cut off at the limit with a 413, and
   # the next request on the same connection is not left waiting: the server
   # may answer it, or close the connection so that the caller (in
@@ -549,35 +573,41 @@ if with_limits
   check.call("a request is admitted before its body is read", upload_status == "503", upload_status.inspect)
 
   # The memory budget, with every byte held under the check’s control. Each
-  # of two users gets 30 requests to /park with a 30,000-byte body; they are
-  # admitted and wait in the scripted client, so the server holds 1.8MB of
-  # request bodies until the check releases them. A 400KB response announced
-  # now fits in its own tunnel’s share but not in the 2MB budget: the caller
-  # gets a 503 at once, although the client did send the response. Once ten
-  # parked requests (either user’s) have been answered their bytes are given
-  # back, and the same response is served in full. Nothing here depends on
-  # how much a socket buffers.
+  # of two users gets 30 uploads that declare 30,000 bytes and send none, so
+  # the server holds room for 1.8MB of request bodies until the check sends
+  # them. A 400KB response announced now fits in its own tunnel’s share but
+  # not in the 2MB budget: the caller gets a 502 at once (the local app has
+  # run, so no retry is invited), although the client did send the response.
+  # Once ten uploads (either user’s) are finished their room is given back,
+  # and the same response is served in full. Nothing here depends on how much
+  # a socket buffers. The short pause lets the server admit the uploads,
+  # which it does as soon as their headers arrive.
   connect(base, OTHER_USER, other_token)
   other_host = "#{OTHER_USER}.socket2me.dev"
-  parked = [HOST, other_host].flat_map do |host|
-    30.times.map { Thread.new { call(base, "/park", method: "POST", host: host, body: "p" * 30_000).first.code } }
-  end
-  all_parked = counted?(PARKED, 60)
+  uploads = [HOST, other_host].flat_map { |host| 30.times.map { unfinished_upload(base, host, 30_000) } }
+  sleep 0.5
   res, took = call(base, "/big")
   sent_anyway = counted?(BIGS, 1, seconds: 1)
-  check.call("a response that does not fit in the memory budget is refused at once",
-             all_parked && res.code == "503" && res["retry-after"] == "1" && sent_anyway && took < 1,
-             "#{PARKED.size} parked; /big: #{res.code} in #{took.round(2)}s, client sent it: #{sent_anyway}")
-  10.times { RELEASE.push(true) }
-  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
-  sleep 0.05 until parked.count { |thread| !thread.alive? } >= 10 ||
-                   Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+  check.call("a response that does not fit in the memory budget is refused at once, with no invitation to retry",
+             res.code == "502" && res["retry-after"].nil? && res.body.include?("No room") && sent_anyway && took < 1,
+             "/big: #{res.code} #{res.body[0, 60]} in #{took.round(2)}s, client sent it: #{sent_anyway}")
+  finished = uploads.shift(10).map { |upload| finish_upload(upload) }
   res, = call(base, "/big")
-  check.call("room comes back once held requests are answered, and the response is then served",
+  check.call("room comes back once held requests are finished, and the response is then served",
              res.code == "200" && res.body.bytesize == BIG, "#{res.code}, #{res.body.bytesize} bytes")
-  50.times { RELEASE.push(true) }
-  codes = parked.map(&:value)
-  check.call("the parked requests are all answered", codes.all?("200"), codes.tally.inspect)
+  codes = finished + uploads.map { |upload| finish_upload(upload) }
+  check.call("the held uploads are all answered", codes.all?("200"), codes.tally.inspect)
+
+  # A request’s own body is given back once it has been sent, so it does not
+  # crowd out its response: 16 unfinished uploads hold about 485KB of this
+  # tunnel’s 1.5MB share, and a 30,000-byte upload answered with 1,000,000
+  # bytes would not fit if its body were still counted.
+  uploads = 16.times.map { unfinished_upload(base, HOST, 30_000) }
+  sleep 0.5
+  res, = call(base, "/million", method: "POST", body: "p" * 30_000)
+  check.call("an upload’s own body does not crowd out its response",
+             res.code == "200" && res.body.bytesize == 1_000_000, "#{res.code} #{res.body.to_s[0, 60]}")
+  uploads.each { |upload| finish_upload(upload) }
   call(base, "/vanish", host: other_host) # the second user’s tunnel is not needed again
 
   # A response body sent in ten chunks half a second apart takes longer than

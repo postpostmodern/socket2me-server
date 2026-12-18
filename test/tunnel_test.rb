@@ -349,12 +349,73 @@ class TunnelTest < Minitest::Test
       @connection.deliver({ "type" => "response", "id" => "a" })
       @tunnel.receive
       @now = 50.0
-      assert_match(/not answered a ping/, @tunnel.unresponsive(45))
+      assert_match(/neither answered a ping nor acknowledged anything/, @tunnel.unresponsive(45))
 
       @connection.deliver({ "type" => "pong", "id" => ping["id"] })
       @connection.deliver({ "type" => "response", "id" => "b" })
       @tunnel.receive
       assert_nil @tunnel.unresponsive(45)
+    end
+  end
+
+  # On a slow link the pong waits behind a body, but the acks show the client
+  # is reading: ack progress restarts the wait for the pong.
+  def test_acks_count_as_an_answer_while_a_pong_is_on_its_way
+    body = "x" * (Socket2Me::Wire::ACK_BYTES * 2)
+    bounded do |task|
+      serve(task)
+      @tunnel.send_request('{"body_bytes":524288}', body, @tunnel.admit(0, within: 0))
+      @connection.next_frame(:text)
+      @connection.next_frame(:binary)
+      @tunnel.ping
+      task.async { @tunnel.receive }
+      @now = 40.0
+      @connection.deliver({ "type" => "ack", "bytes" => CHUNK })
+      sleep 0.01
+      @now = 80.0
+      assert_nil @tunnel.unresponsive(45)
+      @now = 86.0
+      refute_nil @tunnel.unresponsive(45)
+    end
+  end
+
+  # A request’s own bytes are given back once the writer has sent them, or
+  # when it is taken back unsent; its place lasts until it is let go.
+  def test_a_requests_bytes_are_given_back_once_sent_and_its_place_kept
+    bounded do |task|
+      sent = @tunnel.admit(1000, within: 0)
+      unsent = @tunnel.admit(500, within: 0)
+      @tunnel.send_request("{}", "x" * 1000, sent)
+      @tunnel.send_request("{}", "y" * 500, unsent)
+      assert_equal 1500, @budget.held
+      @tunnel.withdraw(unsent)
+      assert_equal 1000, @budget.held
+      serve(task)
+      @connection.next_frame(:text)
+      @connection.next_frame(:binary)
+      sleep 0.01
+      assert_equal [0, 2], [@budget.held, @tunnel.in_flight]
+      [sent, unsent].each(&:release)
+      assert_equal 0, @tunnel.in_flight
+    end
+  end
+
+  # A request that ends while its response body is arriving lets the bytes
+  # go at once; the rest of the body is thrown away and never returned.
+  def test_withdrawing_a_request_drops_its_arriving_response_body
+    bounded do |task|
+      hold = @tunnel.admit(0, within: 0)
+      assert hold.add?(6)
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 6 })
+      @connection.deliver_binary("abc")
+      receiving = task.async { @tunnel.receive { hold } }
+      sleep 0.01
+      @tunnel.withdraw(hold)
+      hold.release
+      assert_equal [0, 0], [@budget.held, @tunnel.in_flight]
+      @connection.deliver_binary("def")
+      @connection.deliver({ "type" => "response", "id" => "b" })
+      assert_equal "b", receiving.wait.first["id"]
     end
   end
 

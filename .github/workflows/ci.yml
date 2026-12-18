@@ -18,6 +18,7 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,12 +31,15 @@ jobs:
         run: bundle exec rake test
       - name: A real server and tunnel over real sockets
         run: bin/smoke
+      - name: Lint
+        run: bundle exec rubocop
       - name: Known vulnerabilities in the gems
         run: bundle exec bundler-audit check --update
 
   image:
     name: Production image
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,3 +52,29 @@ jobs:
       # it with the restrictions in config/deploy.yml and runs bin/smoke against it.
       - name: Build the image and check it under production restrictions
         run: bin/smoke-image
+
+  shared-files:
+    name: Files shared with the client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A change to the protocol is made in both repositories on branches with
+      # the same name, so compare with the client’s branch of that name when
+      # there is one, and its main branch otherwise.
+      - name: Fetch the client
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          client=https://github.com/postpostmodern/socket2me
+          git clone --depth 1 --branch "$BRANCH" "$client" ../socket2me ||
+            git clone --depth 1 "$client" ../socket2me
+      - name: The shared files are the same in both repositories
+        run: |
+          status=0
+          for file in lib/wire.rb lib/limited_framer.rb .rubocop.yml test/wire_test.rb test/limited_framer_test.rb; do
+            diff -u "../socket2me/$file" "$file" || status=1
+          done
+          exit "$status"

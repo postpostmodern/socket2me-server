@@ -1,7 +1,8 @@
 # Dependabot opens a pull request when something this app runs on has a new
-# release. Security fixes are raised as soon as they are published, whatever the
-# schedule below says, once "Dependabot security updates" is switched on in the
-# repository settings.
+# release. Security fixes for gems and actions are raised as soon as they are
+# published, whatever the schedule below says, once "Dependabot security updates"
+# is switched on in the repository settings. The Ruby image gets version updates
+# only: a Ruby security release arrives with the daily check below.
 version: 2
 updates:
   # The Ruby the production image is built from (the FROM line in Dockerfile).

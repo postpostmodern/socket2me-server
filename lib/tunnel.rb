@@ -1,149 +1,402 @@
 # frozen_string_literal: true
 
 require "json"
+require "securerandom"
 require "async"
-require "async/queue"
-require "protocol/websocket/message"
+require "async/condition"
 
+require_relative "budget"
 require_relative "wire"
 
 module Socket2Me
   # One logged-in client connection. After login this object is the only code
-  # that reads from or writes to that connection, and it keeps count of the
-  # work the connection currently owes us.
+  # that reads from or writes to that connection. It also keeps count of what
+  # the connection owes us, decides when to give up on it, and keeps the
+  # memory its bodies use within its share and the server’s budget.
   #
-  # Three fibers touch a tunnel:
+  # Four fibers work on a tunnel:
   #
-  # - the connection's own fiber (App#serve_client) calls `receive` in a loop:
+  # - the connection’s own fiber (App#serve_client) calls `receive` in a loop:
   #   it is the only reader;
-  # - the writer fiber started by `start` is the only writer: everyone else
-  #   calls `send_message`, which only queues, so messages go out whole and in
-  #   order (an envelope and its body are queued as one item and written back
-  #   to back);
-  # - request fibers call `reserve` / `send_message` / `release`.
+  # - the writer, started by `start`, is the only writer. Everyone else queues.
+  #   Bodiless messages (ready, ping, pong, error) go before anything else; a
+  #   request’s envelope goes next, and its body follows chunk by chunk while
+  #   the window is open, with any message queued meanwhile slipped in between
+  #   two chunks;
+  # - the watch, also started by `start`, pings the client and drops it when it
+  #   stops answering;
+  # - request fibers call `admit`, `send_request` and `withdraw`.
   #
   # There are no locks; see the concurrency note on Socket2Me::App.
+  #
+  # Why a window. Under Falcon the WebSocket does not write to the socket: it
+  # appends to a queue in memory that another fiber drains, so a write never
+  # waits and a client that has stopped reading never slows the writer down.
+  # The window is what bounds that queue. The client acknowledges what it has
+  # read (see Wire), and the writer stops once WINDOW_BYTES of request bodies
+  # are out and unacknowledged.
   class Tunnel
-    # The peer sent something the protocol does not allow.
-    class Violation < StandardError; end
+    Limits = Data.define(
+      :envelope_bytes, # the largest envelope from the client
+      :body_bytes,     # the largest response body from the client
+      :in_flight,      # how many requests may be outstanding at once
+      :held_bytes      # how many body bytes this tunnel may hold at once
+    )
 
-    Limits = Struct.new(:envelope_bytes, :body_bytes, :in_flight, :in_flight_bytes, keyword_init: true)
+    # A request queued for the writer.
+    Outgoing = Data.define(:envelope, :body, :hold)
 
-    attr_reader :username, :in_flight, :in_flight_bytes
+    # One request’s claim on its tunnel: a place among the requests in flight,
+    # and the body bytes held for it (its request body, and its response body
+    # once one is announced), counted against the tunnel’s share and the
+    # server’s budget.
+    #
+    # Whoever is using those bytes holds on to it: the request’s own fiber (or
+    # the Rack body it hands the response to), the writer while it sends the
+    # request body, and the reader while the response body arrives. The place
+    # and the bytes are given back when the last of them lets go.
+    class Hold
+      attr_reader :bytes
 
-    def initialize(connection, username:, limits:, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+      def initialize(tunnel, bytes)
+        @tunnel = tunnel
+        @bytes = bytes
+        @holders = 1
+      end
+
+      def retain
+        @holders += 1
+        self
+      end
+
+      def release
+        @holders -= 1
+        @tunnel.finish(self) if @holders.zero?
+      end
+
+      # Counts `more` bytes as well, if the tunnel and the budget have room.
+      # Never waits. Returns whether they were taken.
+      def add?(more)
+        return false unless @tunnel.room_for?(more)
+
+        @tunnel.take(more)
+        @bytes += more
+        true
+      end
+
+      # Gives back what was reserved and turned out not to be needed.
+      def shrink_to(bytes)
+        @tunnel.give(@bytes - bytes)
+        @bytes = bytes
+      end
+    end
+
+    attr_reader :username, :in_flight, :held_bytes, :dropped
+
+    def initialize(connection, username:, limits:, budget:,
+                   clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
       @connection = connection
       @username = username
       @limits = limits
+      @budget = budget
       @clock = clock
-      @outbound = Async::Queue.new
+      @reader = Wire::Reader.new(connection, envelope_bytes: limits.envelope_bytes, body_bytes: limits.body_bytes,
+                                             clock: clock)
+
+      # What the writer has to send: bodiless messages, then requests, and the
+      # request whose body it is part-way through, with how far it has got.
+      @messages = []
+      @requests = []
+      @sending = nil
+      @offset = 0
+      @wake = Async::Condition.new
+      @woken = false
+      @closing = false
+
+      # The window: request-body bytes sent and acknowledged on this
+      # connection, and since when the writer has been waiting for an ack.
+      @sent = 0
+      @acked = 0
+      @stalled_since = nil
+
+      # The ping waiting for its pong.
+      @ping_id = nil
+      @ping_sent_at = nil
+
+      # What the requests in flight hold.
       @in_flight = 0
-      @in_flight_bytes = 0
-      @heard_at = clock.call
-      @tasks = []
+      @held_bytes = 0
+      @waiting = 0
+      @arriving = nil
+
+      @closed = false
+      @dropped = nil
     end
 
-    # Starts the writer fiber. `task` is the fiber serving this connection;
-    # stopping it is how the tunnel is shut down from elsewhere.
-    def start(task)
+    # Starts the writer and the watch. `task` is the fiber serving this
+    # connection; stopping it is how the tunnel is shut down from elsewhere.
+    #
+    # The watch pings every `ping_every` seconds and drops the client when, for
+    # longer than `drop_after` seconds, nothing at all has arrived from it, or
+    # its last ping has gone unanswered, or the window has been closed with no
+    # ack. A client that cannot keep up with one of those for that long is
+    # not reading what we send, and every request sent to it would wait for
+    # nothing.
+    def start(task, ping_every:, drop_after:)
       @task = task
-      spawn do
-        while (item = @outbound.dequeue)
-          envelope, body, then_stop = item
-          @connection.send_text(envelope)
-          @connection.send_binary(body) if body
-          @connection.flush
-          stop_serving if then_stop
+      @writer = task.async do
+        write
+        stop_serving
+      rescue StandardError => e
+        @dropped ||= "could not write to it (#{e.class})"
+        stop_serving
+      end
+      @watch = task.async do
+        loop do
+          sleep ping_every
+          if (reason = unresponsive(drop_after))
+            @dropped = reason
+            break stop_serving
+          end
+          ping
         end
       end
     end
 
-    # Runs a block in a fiber that lives and dies with this tunnel.
-    def spawn(&block)
-      @tasks << @task.async(&block)
+    # --- reading -------------------------------------------------------------
+
+    # Reads until a message for the app arrives, and returns it as
+    # [envelope, body]; nil when the client has closed. Pings, pongs and acks
+    # are dealt with here. Raises Wire::Violation when the client breaks the
+    # protocol.
+    #
+    # The block is asked about each response that announces a body, before any
+    # of the body is read: it returns the Hold the body is to be counted
+    # against (having added the bytes to it), or nil to have the body thrown
+    # away. The reader holds on to that Hold until the body is complete.
+    def receive(&accept)
+      admit_body = accept && ->(envelope) { @arriving = accept.call(envelope)&.retain }
+      loop do
+        message = @reader.read(&admit_body) or return nil
+        envelope, body = message
+
+        case envelope["type"]
+        when "pong" then answered(envelope["id"])
+        when "ack" then acknowledged(envelope["bytes"])
+        when "ping" then pong(envelope["id"])
+        when "error" then nil # the client has no errors to report to the server
+        else
+          if body
+            @arriving&.release
+            @arriving = nil
+          end
+          return message
+        end
+      end
     end
 
-    # Queues one message: a JSON envelope and, optionally, the body that goes
-    # with it. Never waits.
-    def send_message(envelope, body = nil)
-      @outbound.enqueue([ envelope, body, false ])
+    # --- writing ---------------------------------------------------------------
+
+    # Queues a bodiless message to go ahead of every request. Never waits.
+    def send_message(envelope)
+      return if @closing
+
+      @messages << envelope
+      wake_writer
     end
 
-    # Reads the next message. Returns [envelope, body], where body is nil unless
-    # the envelope announced one, or nil when the client has closed.
-    def receive
-      framer.limit = @limits.envelope_bytes
-      message = @connection.read or return nil
-      raise Violation, "expected a text message" unless message.is_a?(Protocol::WebSocket::TextMessage)
+    # Queues a request: its envelope, and its body (binary, possibly empty).
+    # The writer holds on to `hold` while it sends the body. Never waits.
+    def send_request(envelope, body, hold)
+      return if @closing
 
-      envelope = JSON.parse(message.buffer)
-      raise Violation, "expected a JSON object" unless envelope.is_a?(Hash)
-
-      [ envelope, read_body(envelope["body_bytes"]) ]
+      @requests << Outgoing.new(envelope, body, hold)
+      wake_writer
     end
 
-    # Claims room for one more request of `bytes`. Returns false when this
-    # client already has as much outstanding as it is allowed, which is what
-    # stops requests piling up behind a client that is slow or has stopped
-    # reading.
-    def reserve(bytes)
-      return false if @in_flight >= @limits.in_flight
-      return false if @in_flight.positive? && @in_flight_bytes + bytes > @limits.in_flight_bytes
-
-      @in_flight += 1
-      @in_flight_bytes += bytes
-      true
+    # Takes back a request that is still waiting in the queue, so it is never
+    # sent. Once the writer has started on it, it is sent in full: a body cannot
+    # stop part-way.
+    def withdraw(hold)
+      @requests.reject! { |outgoing| outgoing.hold.equal?(hold) }
     end
 
-    def release(bytes)
-      @in_flight -= 1
-      @in_flight_bytes -= bytes
-    end
-
-    # Records that the client answered something, which shows it is still
-    # reading what we send. A client's own pings do not show that.
-    def heard!
-      @heard_at = @clock.call
-    end
-
-    def silent_for
-      @clock.call - @heard_at
-    end
-
-    # Tells the client why, then drops the connection once that has been sent.
+    # Tells the client why, then drops the connection once that has gone out.
+    # Nothing queued after this is sent.
     def hang_up(reason)
-      @outbound.enqueue([ JSON.dump(type: "error", message: reason), nil, true ])
+      send_message(JSON.dump(type: "error", message: reason))
+      @closing = true
+      wake_writer
     end
+
+    # --- what the requests in flight hold ----------------------------------------
+
+    # Waits up to `within` seconds for room for one more request whose body is
+    # `bytes` long: a place among the requests in flight, and room for the
+    # bytes in this tunnel’s share and in the budget. Returns a Hold, or nil
+    # when there was no room in time, too many requests are already waiting,
+    # or the tunnel closed meanwhile.
+    def admit(bytes, within:)
+      return nil if @closed || @waiting >= @limits.in_flight
+
+      @waiting += 1
+      begin
+        Async::Task.current.with_timeout(within) do
+          @budget.wait until @closed || (@in_flight < @limits.in_flight && room_for?(bytes))
+        end
+      rescue Async::TimeoutError
+        return nil
+      ensure
+        @waiting -= 1
+      end
+      return nil if @closed
+
+      take(bytes)
+      @in_flight += 1
+      Hold.new(self, bytes)
+    end
+
+    def closed?
+      @closed
+    end
+
+    # The rest is for Hold.
+
+    def room_for?(bytes)
+      @held_bytes + bytes <= @limits.held_bytes && @budget.room_for?(bytes)
+    end
+
+    def take(bytes)
+      @held_bytes += bytes
+      @budget.take(bytes)
+    end
+
+    def give(bytes)
+      @held_bytes -= bytes
+      @budget.give(bytes)
+    end
+
+    def finish(hold)
+      @in_flight -= 1
+      give(hold.bytes)
+    end
+
+    # --- liveness ----------------------------------------------------------------
+
+    # Why the client should be dropped, or nil if there is no reason yet.
+    def unresponsive(drop_after)
+      now = @clock.call
+      if now - @reader.last_read_at > drop_after
+        "nothing has arrived from it for #{(now - @reader.last_read_at).round}s"
+      elsif @ping_sent_at && now - @ping_sent_at > drop_after
+        "it has not answered a ping for #{(now - @ping_sent_at).round}s"
+      elsif @stalled_since && now - @stalled_since > drop_after
+        "it has not acknowledged a request body for #{(now - @stalled_since).round}s"
+      end
+    end
+
+    # Sends a ping, unless the last one is still waiting for its pong.
+    def ping
+      return if @ping_id
+
+      @ping_id = SecureRandom.hex(8)
+      @ping_sent_at = @clock.call
+      send_message(JSON.dump(type: "ping", id: @ping_id))
+    end
+
+    # --- stopping ------------------------------------------------------------------
 
     # Ends the fiber serving this connection, which runs its cleanup and closes
     # the socket.
     def stop_serving
-      @task&.stop
+      @task&.cancel
     end
 
-    # Stops the writer and anything else started with `spawn`.
+    # Stops the writer and the watch, and lets go of the bodies they held.
+    # Anyone still waiting for room on this tunnel gives up.
     def stop
-      @tasks.each(&:stop)
+      @closed = true
+      @closing = true
+      [@writer, @watch].each { |task| task&.cancel }
+      @sending&.hold&.release
+      @sending = nil
+      @arriving&.release
+      @arriving = nil
+      @requests.clear
+      @budget.freed!
     end
 
     private
 
-    def framer
-      @connection.framer
+    def write
+      loop do
+        if (envelope = @messages.shift)
+          @connection.send_text(envelope)
+        elsif @closing
+          break @connection.flush
+        elsif @sending && window.positive?
+          send_chunk
+        elsif @sending.nil? && (outgoing = @requests.shift)
+          begin_request(outgoing)
+        else
+          @stalled_since ||= @clock.call if @sending
+          @connection.flush
+          @wake.wait unless @woken
+          @woken = false
+        end
+      end
     end
 
-    def read_body(size)
-      return nil if size.nil? || size == 0
-      raise Violation, "body_bytes must be a whole number" unless size.is_a?(Integer) && size.positive?
-      raise Violation, "body of #{size} bytes is over the limit" if size > @limits.body_bytes
+    def wake_writer
+      @woken = true
+      @wake.signal
+    end
 
-      framer.limit = size
-      message = @connection.read
-      unless message.is_a?(Protocol::WebSocket::BinaryMessage) && message.buffer.bytesize == size
-        raise Violation, "expected a binary message of #{size} bytes"
-      end
+    def window
+      Wire::WINDOW_BYTES - (@sent - @acked)
+    end
 
-      message.buffer
+    def begin_request(outgoing)
+      @connection.send_text(outgoing.envelope)
+      return if outgoing.body.empty?
+
+      @sending = outgoing
+      @offset = 0
+      outgoing.hold.retain
+    end
+
+    def send_chunk
+      body = @sending.body
+      size = [Wire::CHUNK_BYTES, body.bytesize - @offset, window].min
+      @connection.send_binary(body.byteslice(@offset, size))
+      @offset += size
+      @sent += size
+      return if @offset < body.bytesize
+
+      @sending.hold.release
+      @sending = nil
+    end
+
+    def pong(id)
+      send_message(JSON.dump(type: "pong", id: id.is_a?(String) ? id[0, 64] : nil))
+    end
+
+    def answered(id)
+      return unless @ping_id && id == @ping_id
+
+      @ping_id = nil
+      @ping_sent_at = nil
+    end
+
+    def acknowledged(bytes)
+      raise Wire::Violation, "ack must count bytes as a whole number" unless bytes.is_a?(Integer)
+      raise Wire::Violation, "ack of #{bytes} went backwards from #{@acked}" if bytes < @acked
+      raise Wire::Violation, "ack of #{bytes} is more than the #{@sent} sent" if bytes > @sent
+      return if bytes == @acked
+
+      @acked = bytes
+      @stalled_since = nil
+      wake_writer
     end
   end
 end

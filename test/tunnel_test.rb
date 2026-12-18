@@ -4,176 +4,422 @@ require "test_helper"
 require "tunnel"
 
 class TunnelTest < Minitest::Test
-  Violation = Socket2Me::Tunnel::Violation
+  Violation = Socket2Me::Wire::Violation
+  Tunnel = Socket2Me::Tunnel
+  CHUNK = Socket2Me::Wire::CHUNK_BYTES
+  WINDOW = Socket2Me::Wire::WINDOW_BYTES
+  MB = 1024 * 1024
 
   def setup
     @connection = FakeConnection.new
-    @limits = Socket2Me::Tunnel::Limits.new(envelope_bytes: 1000, body_bytes: 5000, in_flight: 3, in_flight_bytes: 100)
     @now = 0.0
-    @tunnel = Socket2Me::Tunnel.new(@connection, username: "k7x2pq9wz3ma", limits: @limits, clock: -> { @now })
+    @budget = Socket2Me::Budget.new(6 * MB)
+    @tunnel = tunnel_on(@connection)
   end
 
   # --- reading ----------------------------------------------------------------
 
-  def test_receives_an_envelope_without_a_body
-    Sync do
-      @connection.deliver({ "type" => "pong", "id" => "p1" })
-      assert_equal [ { "type" => "pong", "id" => "p1" }, nil ], @tunnel.receive
+  def test_receives_a_response_without_a_body
+    bounded do
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 0 })
+      assert_equal [{ "type" => "response", "id" => "a", "body_bytes" => 0 }, nil], @tunnel.receive
     end
   end
 
-  def test_receives_the_body_that_follows_its_envelope
-    body = (0..255).map(&:chr).join.b
-    Sync do
-      @connection.deliver({ "type" => "response", "body_bytes" => body.bytesize }, body)
-      envelope, received = @tunnel.receive
-      assert_equal "response", envelope["type"]
-      assert_equal body, received
-    end
-  end
-
-  # The cap in force for each read is the small one for the JSON, then exactly
-  # the announced size for the body: never more than what is expected next.
-  def test_each_read_is_capped_at_what_is_expected_next
-    Sync do
-      @connection.deliver({ "type" => "response", "body_bytes" => 42 }, "x" * 42)
-      @connection.deliver({ "type" => "pong" })
-      2.times { @tunnel.receive }
-      assert_equal [ 1000, 42, 1000 ], @connection.limits_at_read
-    end
-  end
-
-  def test_a_body_of_zero_bytes_has_no_frame
-    Sync do
-      @connection.deliver({ "type" => "response", "body_bytes" => 0 })
-      @connection.deliver({ "type" => "pong" })
-      assert_equal [ { "type" => "response", "body_bytes" => 0 }, nil ], @tunnel.receive
-      assert_equal "pong", @tunnel.receive.first["type"]
+  def test_receives_a_response_body_sent_in_chunks
+    body = Random.bytes((CHUNK * 2) + 10)
+    bounded do
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => body.bytesize }, body)
+      assert_equal body, @tunnel.receive.last
     end
   end
 
   def test_returns_nil_when_the_client_closes
-    Sync do
+    bounded do
       @connection.hang_up
       assert_nil @tunnel.receive
     end
   end
 
-  def test_refuses_a_body_over_the_limit_without_reading_it
-    Sync do
-      @connection.deliver({ "type" => "response", "body_bytes" => 5001 })
+  def test_a_protocol_violation_is_raised
+    bounded do
+      @connection.deliver_binary("stray")
       assert_raises(Violation) { @tunnel.receive }
-      assert_equal [ 1000 ], @connection.limits_at_read
     end
   end
 
-  def test_refuses_a_body_size_that_is_not_a_whole_number
-    [ -1, 1.5, "10", [ 1 ], true ].each do |size|
-      Sync do
-        @connection.deliver({ "type" => "response", "body_bytes" => size })
-        assert_raises(Violation, size.inspect) { @tunnel.receive }
+  # The block is asked before the body is read; a refused body never comes back.
+  def test_a_body_refused_by_the_block_is_skipped
+    bounded do
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 3 }, "abc")
+      @connection.deliver({ "type" => "response", "id" => "b", "body_bytes" => 2 }, "ok")
+      asked = []
+      envelope, body = @tunnel.receive do |announced|
+        asked << announced["id"]
+        announced["id"] == "b" ? @tunnel.admit(0, within: 0) : nil
       end
+      assert_equal %w[a b], asked
+      assert_equal %w[b ok], [envelope["id"], body]
     end
   end
 
-  def test_refuses_a_body_of_the_wrong_size_or_kind
-    Sync do
-      @connection.deliver({ "type" => "response", "body_bytes" => 10 }, "short")
-      assert_raises(Violation) { @tunnel.receive }
-
-      @connection.deliver({ "type" => "response", "body_bytes" => 4 })
-      @connection.deliver_text("text")
-      assert_raises(Violation) { @tunnel.receive }
+  # The reader holds on to the Hold while the body arrives, so the request
+  # giving up meanwhile does not give back bytes still in use.
+  def test_the_reader_holds_the_bytes_until_the_body_is_in
+    bounded do |task|
+      hold = @tunnel.admit(0, within: 0)
+      assert hold.add?(6)
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 6 })
+      @connection.deliver_binary("abc")
+      receiving = task.async { @tunnel.receive { hold } }
+      sleep 0.01
+      hold.release
+      assert_equal 6, @budget.held, "bytes still arriving were given back"
+      @connection.deliver_binary("def")
+      receiving.wait
+      assert_equal 0, @budget.held
+      assert_equal 0, @tunnel.in_flight
     end
   end
 
-  def test_refuses_an_envelope_that_is_not_a_json_object_in_a_text_frame
-    Sync do
-      @connection.deliver_binary("{}")
-      assert_raises(Violation) { @tunnel.receive }
-
-      @connection.deliver_text("[1,2,3]")
-      assert_raises(Violation) { @tunnel.receive }
-
-      @connection.deliver_text("not json")
-      assert_raises(JSON::ParserError) { @tunnel.receive }
+  def test_pings_from_the_client_are_answered_and_not_returned
+    bounded do |task|
+      serve(task)
+      @connection.deliver({ "type" => "ping", "id" => "x" * 100 })
+      @connection.deliver({ "type" => "response", "id" => "a" })
+      assert_equal "a", @tunnel.receive.first["id"]
+      assert_equal [{ "type" => "pong", "id" => "x" * 64 }, nil], @connection.next_message
     end
   end
 
   # --- writing ----------------------------------------------------------------
 
-  # Two fibers send at the same moment. Each envelope must be followed at once
-  # by its own body, never by the other message's envelope.
-  def test_an_envelope_and_its_body_are_written_back_to_back
-    Sync do |task|
-      serving = task.async do |serve|
-        @tunnel.start(serve)
-        sleep
-      end
-      task.async { @tunnel.send_message('{"n":1}', "body-one") }
-      task.async { @tunnel.send_message('{"n":2}', "body-two") }
-      task.async { @tunnel.send_message('{"n":3}') }
+  def test_a_request_body_goes_out_in_chunks_after_its_envelope
+    body = Random.bytes((CHUNK * 2) + 10)
+    bounded do |task|
+      serve(task)
+      @tunnel.send_request('{"type":"request","body_bytes":131082}', body, @tunnel.admit(body.bytesize, within: 0))
+      assert_equal body, @connection.next_message.last
+      assert_equal([CHUNK, CHUNK, 10], @connection.written.drop(1).map { |_, chunk| chunk.bytesize })
+    end
+  end
+
+  # Two fibers send at the same moment, and every write gives way to other
+  # fibers. Each envelope must still be followed at once by its own body.
+  def test_requests_do_not_interleave
+    bounded do |task|
+      serve(task)
+      [%w[1 body-one], %w[2 body-two], ["3", ""]].map do |n, body|
+        hold = @tunnel.admit(0, within: 0)
+        task.async { @tunnel.send_request(JSON.dump(n: n, body_bytes: body.bytesize), body, hold) }
+      end.each(&:wait)
+      3.times { @connection.next_message }
+      assert_equal [[:text, '{"n":"1","body_bytes":8}'], [:binary, "body-one"], [:text, '{"n":"2","body_bytes":8}'],
+                    [:binary, "body-two"], [:text, '{"n":"3","body_bytes":0}']], @connection.written
+    end
+  end
+
+  # A message queued after a request still goes first, and one queued while
+  # a body is going out goes between two of its chunks.
+  def test_messages_go_ahead_of_requests_and_between_chunks
+    body = "x" * (WINDOW + CHUNK)
+    bounded do |task|
+      @tunnel.send_request(JSON.dump(body_bytes: body.bytesize), body, @tunnel.admit(0, within: 0))
+      @tunnel.send_message('{"type":"ready"}')
+      serve(task)
+      2.times { @connection.next_frame(:text) }
+      (WINDOW / CHUNK).times { @connection.next_frame(:binary) }
+      @tunnel.send_message('{"type":"ping","id":"p"}')
+      assert_equal '{"type":"ping","id":"p"}', @connection.next_frame(:text)
+      @connection.deliver({ "type" => "ack", "bytes" => CHUNK })
+      task.async { @tunnel.receive }
+      @connection.next_frame(:binary)
+      assert_equal [:text, :text, *[:binary] * (WINDOW / CHUNK), :text, :binary], @connection.written.map(&:first)
+      assert_equal '{"type":"ready"}', @connection.written.first.last
+    end
+  end
+
+  # With nothing acknowledged the writer stops at the window, and an ack lets
+  # it go on.
+  def test_the_window_bounds_what_is_sent_and_not_acknowledged
+    body = "x" * (WINDOW + CHUNK)
+    bounded do |task|
+      serve(task)
+      @tunnel.send_request(JSON.dump(body_bytes: body.bytesize), body, @tunnel.admit(0, within: 0))
+      @connection.next_frame(:text)
+      (WINDOW / CHUNK).times { @connection.next_frame(:binary) }
       sleep 0.01
-      assert_equal [ [ :text, '{"n":1}' ], [ :binary, "body-one" ], [ :text, '{"n":2}' ], [ :binary, "body-two" ],
-                     [ :text, '{"n":3}' ] ], @connection.written
-      serving.stop
+      assert_equal 1 + (WINDOW / CHUNK), @connection.written.length, "the writer went past the window"
+      @connection.deliver({ "type" => "ack", "bytes" => CHUNK })
+      task.async { @tunnel.receive }
+      assert_equal CHUNK, @connection.next_frame(:binary).bytesize
+    end
+  end
+
+  def test_acks_that_do_not_fit_what_was_sent_are_violations
+    [-1, 1, 1.0, "0", nil].each do |bytes|
+      bounded do
+        @connection.deliver({ "type" => "ack", "bytes" => bytes })
+        assert_raises(Violation, bytes.inspect) { @tunnel.receive }
+      end
+    end
+  end
+
+  def test_an_ack_cannot_go_backwards
+    bounded do |task|
+      serve(task)
+      @tunnel.send_request('{"body_bytes":10}', "x" * 10, @tunnel.admit(0, within: 0))
+      @connection.next_message
+      @connection.deliver({ "type" => "ack", "bytes" => 5 })
+      assert_raises(Violation) { @tunnel.receive }
+    end
+  end
+
+  def test_a_withdrawn_request_is_never_sent
+    bounded do |task|
+      hold = @tunnel.admit(0, within: 0)
+      @tunnel.send_request('{"n":1}', "body", hold)
+      @tunnel.send_request('{"n":2}', "", @tunnel.admit(0, within: 0))
+      @tunnel.withdraw(hold)
+      serve(task)
+      assert_equal({ "n" => 2 }, @connection.next_message.first)
+    end
+  end
+
+  # The writer holds on to the request while it sends the body: the caller
+  # giving up part-way does not give back bytes still being sent.
+  def test_the_writer_holds_the_bytes_until_the_body_is_sent
+    body = "x" * (WINDOW + CHUNK)
+    bounded do |task|
+      serve(task)
+      hold = @tunnel.admit(body.bytesize, within: 0)
+      @tunnel.send_request('{"body_bytes":1114112}', body, hold)
+      @connection.next_frame(:text)
+      @connection.next_frame(:binary)
+      @tunnel.withdraw(hold)
+      hold.release
+      assert_equal body.bytesize, @budget.held
+      ((WINDOW / CHUNK) - 1).times { @connection.next_frame(:binary) }
+      @connection.deliver({ "type" => "ack", "bytes" => WINDOW })
+      task.async { @tunnel.receive }
+      @connection.next_frame(:binary)
+      sleep 0
+      assert_equal 0, @budget.held
     end
   end
 
   def test_hang_up_tells_the_client_why_and_then_stops_serving
-    Sync do |task|
-      cleaned_up = false
-      serving = task.async do |serve|
-        @tunnel.start(serve)
-        sleep
-      ensure
-        cleaned_up = true
-        @tunnel.stop
-      end
+    bounded do |task|
+      serving = serve(task)
+      @tunnel.send_request('{"n":1}', "", @tunnel.admit(0, within: 0))
       @tunnel.hang_up("replaced by a newer connection")
       serving.wait
-      assert cleaned_up
-      assert_equal [ { "type" => "error", "message" => "replaced by a newer connection" } ], @connection.envelopes
+      assert_equal [{ "type" => "error", "message" => "replaced by a newer connection" }], @connection.envelopes
     end
   end
 
-  # --- how much the client owes us --------------------------------------------
+  # --- what the requests in flight hold ----------------------------------------
 
-  def test_reserve_stops_at_the_request_limit
-    3.times { assert @tunnel.reserve(1) }
-    refute @tunnel.reserve(1)
-    @tunnel.release(1)
-    assert @tunnel.reserve(1)
+  def test_admit_counts_a_place_and_the_bytes_until_released
+    bounded do
+      hold = @tunnel.admit(100, within: 0)
+      assert_equal [1, 100, 100], [@tunnel.in_flight, @tunnel.held_bytes, @budget.held]
+      hold.release
+      assert_equal [0, 0, 0], [@tunnel.in_flight, @tunnel.held_bytes, @budget.held]
+    end
   end
 
-  def test_reserve_stops_at_the_byte_limit
-    assert @tunnel.reserve(60)
-    refute @tunnel.reserve(60)
-    assert @tunnel.reserve(40)
-    assert_equal 100, @tunnel.in_flight_bytes
+  def test_admit_waits_for_a_place_and_gives_up_in_time
+    bounded do |task|
+      holds = 3.times.map { @tunnel.admit(0, within: 0) }
+      assert_nil @tunnel.admit(0, within: 0.01)
+
+      waiting = task.async { @tunnel.admit(0, within: 2) }
+      sleep 0.01
+      holds.first.release
+      assert waiting.wait, "a request waiting for a place was not let in when one came free"
+    end
   end
 
-  # A single request larger than the byte budget is still served when nothing
-  # else is outstanding; otherwise it could never be.
-  def test_a_lone_request_is_admitted_whatever_its_size
-    assert @tunnel.reserve(5000)
-    refute @tunnel.reserve(1)
+  def test_admit_waits_for_room_in_the_tunnels_share
+    bounded do |task|
+      hold = @tunnel.admit(3 * MB, within: 0)
+      assert_nil @tunnel.admit(2 * MB, within: 0.01)
+      waiting = task.async { @tunnel.admit(2 * MB, within: 2) }
+      sleep 0.01
+      hold.shrink_to(MB)
+      assert waiting.wait
+    end
   end
 
-  def test_release_returns_what_reserve_took
-    @tunnel.reserve(70)
-    @tunnel.reserve(20)
-    @tunnel.release(70)
-    @tunnel.release(20)
-    assert_equal 0, @tunnel.in_flight
-    assert_equal 0, @tunnel.in_flight_bytes
+  # The budget is shared: one tunnel’s bytes leave less for every other.
+  def test_admit_waits_for_room_in_the_budget
+    @budget = Socket2Me::Budget.new(4 * MB)
+    mine = tunnel_on(FakeConnection.new)
+    other = tunnel_on(FakeConnection.new)
+    bounded do |task|
+      held = other.admit(3 * MB, within: 0)
+      assert_nil mine.admit(2 * MB, within: 0.01)
+      waiting = task.async { mine.admit(2 * MB, within: 2) }
+      sleep 0.01
+      held.release
+      assert waiting.wait
+    end
   end
 
-  def test_silence_is_measured_from_the_last_answer
-    @now = 10.0
-    assert_in_delta 10.0, @tunnel.silent_for
-    @tunnel.heard!
-    @now = 12.5
-    assert_in_delta 2.5, @tunnel.silent_for
+  # Waiting is not open-ended: beyond one waiter per place, the answer is no
+  # at once.
+  def test_only_so_many_requests_may_wait
+    bounded do |task|
+      3.times { @tunnel.admit(0, within: 0) }
+      3.times { task.async { @tunnel.admit(0, within: 2) } }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      assert_nil @tunnel.admit(0, within: 2)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.5
+    end
+  end
+
+  def test_requests_waiting_for_room_give_up_when_the_tunnel_stops
+    bounded do |task|
+      3.times { @tunnel.admit(0, within: 0) }
+      waiting = task.async { @tunnel.admit(0, within: 2) }
+      sleep 0.01
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @tunnel.stop
+      assert_nil waiting.wait
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.5
+      assert_nil @tunnel.admit(0, within: 0)
+    end
+  end
+
+  def test_a_hold_grows_only_into_room_that_is_there
+    bounded do
+      hold = @tunnel.admit(3 * MB, within: 0)
+      refute hold.add?(2 * MB)
+      assert hold.add?(MB)
+      assert_equal 4 * MB, @budget.held
+    end
+  end
+
+  def test_stopping_lets_go_of_bodies_being_sent_and_received
+    bounded do |task|
+      serve(task)
+      sending = @tunnel.admit(WINDOW * 2, within: 0)
+      @tunnel.send_request('{"body_bytes":2097152}', "x" * (WINDOW * 2), sending)
+      @connection.next_frame(:text)
+      receiving = @tunnel.admit(0, within: 0)
+      receiving.add?(10)
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 10 }, "abc")
+      task.async { @tunnel.receive { receiving } }
+      sleep 0.01
+      [sending, receiving].each(&:release)
+      refute_equal 0, @budget.held
+      @tunnel.stop
+      assert_equal [0, 0], [@budget.held, @tunnel.in_flight]
+    end
+  end
+
+  # --- liveness ----------------------------------------------------------------
+
+  def test_a_client_that_sends_nothing_is_unresponsive
+    assert_nil @tunnel.unresponsive(45)
+    @now = 46.0
+    assert_match(/nothing has arrived/, @tunnel.unresponsive(45))
+  end
+
+  def test_anything_arriving_counts_even_part_of_a_body
+    bounded do |task|
+      @connection.deliver({ "type" => "response", "id" => "a", "body_bytes" => 2 })
+      @now = 40.0
+      @connection.deliver_binary("a")
+      task.async { @tunnel.receive }
+      sleep 0.01
+      @now = 80.0
+      assert_nil @tunnel.unresponsive(45)
+    end
+  end
+
+  def test_an_unanswered_ping_makes_a_client_unresponsive
+    bounded do |task|
+      serve(task)
+      @tunnel.ping
+      ping, = @connection.next_message
+      @now = 30.0
+      @connection.deliver({ "type" => "pong", "id" => "not the id" })
+      @connection.deliver({ "type" => "response", "id" => "a" })
+      @tunnel.receive
+      @now = 50.0
+      assert_match(/not answered a ping/, @tunnel.unresponsive(45))
+
+      @connection.deliver({ "type" => "pong", "id" => ping["id"] })
+      @connection.deliver({ "type" => "response", "id" => "b" })
+      @tunnel.receive
+      assert_nil @tunnel.unresponsive(45)
+    end
+  end
+
+  # Until its pong comes back, no second ping goes out.
+  def test_one_ping_at_a_time
+    bounded do |task|
+      serve(task)
+      2.times { @tunnel.ping }
+      @connection.next_message
+      sleep 0.01
+      assert_equal(1, @connection.envelopes.count { |envelope| envelope["type"] == "ping" })
+    end
+  end
+
+  # A client that answers pings but never acknowledges a body is not reading
+  # it; the window has been shut for too long.
+  def test_a_window_shut_too_long_makes_a_client_unresponsive
+    body = "x" * (WINDOW + CHUNK)
+    bounded do |task|
+      serve(task)
+      @tunnel.send_request('{"body_bytes":1114112}', body, @tunnel.admit(0, within: 0))
+      @connection.next_frame(:text)
+      (WINDOW / CHUNK).times { @connection.next_frame(:binary) }
+      sleep 0.01
+      @now = 30.0
+      @connection.deliver({ "type" => "pong" })
+      @connection.deliver({ "type" => "response", "id" => "a" })
+      @tunnel.receive
+      @now = 46.0
+      assert_match(/not acknowledged/, @tunnel.unresponsive(45))
+
+      @connection.deliver({ "type" => "ack", "bytes" => CHUNK })
+      @connection.deliver({ "type" => "response", "id" => "b" })
+      @tunnel.receive
+      assert_nil @tunnel.unresponsive(45)
+    end
+  end
+
+  # The watch itself: it pings on its timer, and stops serving once the
+  # client is unresponsive.
+  def test_the_watch_pings_and_drops
+    bounded do |task|
+      serving = serve(task, ping_every: 0.001, drop_after: 45)
+      assert_equal "ping", @connection.next_message.first["type"]
+      refute serving.finished?
+      @now = 46.0
+      serving.wait
+      assert_match(/nothing has arrived/, @tunnel.dropped)
+    end
+  end
+
+  private
+
+  def tunnel_on(connection)
+    limits = Tunnel::Limits.new(envelope_bytes: 1000, body_bytes: 4 * MB, in_flight: 3, held_bytes: 4 * MB)
+    Tunnel.new(connection, username: "k7x2pq9wz3ma", limits: limits, budget: @budget, clock: -> { @now })
+  end
+
+  # Runs the tunnel’s writer and watch under a serving fiber, as App does.
+  def serve(task, ping_every: 3600, drop_after: 3600)
+    task.async do |serving|
+      @tunnel.start(serving, ping_every: ping_every, drop_after: drop_after)
+      sleep
+    ensure
+      @tunnel.stop
+    end
   end
 end

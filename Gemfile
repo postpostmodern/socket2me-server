@@ -2,7 +2,7 @@
 
 source "https://rubygems.org"
 
-gem "async", "~> 2.37"
+gem "async", "~> 2.38"
 gem "async-websocket"
 gem "falcon"
 gem "logger", "~> 1.7"
@@ -16,6 +16,7 @@ group :development do
   # Checks Gemfile.lock against published security advisories:
   #   bundle exec bundler-audit check --update
   gem "bundler-audit", require: false
+  gem "rubocop", require: false
 end
 
 group :test do

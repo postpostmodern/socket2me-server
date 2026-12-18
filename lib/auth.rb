@@ -5,10 +5,12 @@ require "openssl"
 require "digest"
 
 module Socket2Me
+  # The users who may open a tunnel and their tokens, loaded at boot, and the
+  # check of a login against them.
   module Auth
     module_function
 
-    DEFAULT_PATH = File.expand_path("../../config/server.yml", __dir__)
+    DEFAULT_PATH = File.expand_path("../config/server.yml", __dir__)
 
     # Token source, in precedence order:
     #   1. S2M_USERS env — "user:token,user:token" — how Kamal injects the secret.
@@ -80,9 +82,8 @@ module Socket2Me
 
     def verify_token(username, token)
       expected = users[username]
-      # Reject unknown users and missing/empty tokens outright. Without this a
-      # request for an unconfigured username with no token would compare
-      # nil == nil and authenticate successfully.
+      # Unknown users and missing or empty tokens are refused here: compared as
+      # strings below, an unknown user’s token (nil) would match an empty one.
       return false if expected.nil?
       return false if token.nil? || token.to_s.empty?
 
@@ -92,10 +93,10 @@ module Socket2Me
     # Constant-time comparison that does not leak length. Both sides are hashed
     # to a fixed 32 bytes first so fixed_length_secure_compare never raises on
     # differing lengths (which would itself be a timing/length side channel).
-    def secure_equal?(a, b)
+    def secure_equal?(left, right)
       OpenSSL.fixed_length_secure_compare(
-        Digest::SHA256.digest(a),
-        Digest::SHA256.digest(b),
+        Digest::SHA256.digest(left),
+        Digest::SHA256.digest(right)
       )
     end
   end

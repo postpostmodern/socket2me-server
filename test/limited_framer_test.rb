@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-require "test_helper"
+require "minitest/autorun"
+require "async"
 require "stringio"
 require "protocol/websocket/framer"
 require "protocol/websocket/text_frame"
@@ -12,7 +13,9 @@ require "limited_framer"
 
 # Frames are written with the real protocol-websocket framer into a StringIO and
 # read back through LimitedFramer, so the limits are exercised against real wire
-# bytes rather than a stand-in.
+# bytes rather than a stand-in. Needs nothing from either repository but
+# lib/limited_framer.rb, so the same tests run against the same file on both
+# sides.
 class LimitedFramerTest < Minitest::Test
   Refused = Protocol::WebSocket::ProtocolError
 
@@ -28,7 +31,7 @@ class LimitedFramerTest < Minitest::Test
     assert_raises(Refused) { framer.read_frame }
   end
 
-  # The frame's declared length is checked before its payload is read: only the
+  # The frame’s declared length is checked before its payload is read: only the
   # header has been consumed when the error is raised.
   def test_refuses_an_oversized_frame_before_reading_its_payload
     io = wire { |f| f.write_frame(text("x" * 5000)) }
@@ -45,6 +48,20 @@ class LimitedFramerTest < Minitest::Test
     end
     assert_equal 60, framer.read_frame.length
     assert_raises(Refused) { framer.read_frame }
+  end
+
+  # The second frame’s header says 600 bytes when only 400 are left of the
+  # message’s allowance, so its payload is never read.
+  def test_refuses_a_fragment_that_would_overrun_the_message_before_reading_it
+    io = wire do |f|
+      f.write_frame(text("x" * 600, finished: false))
+      f.write_frame(continuation("x" * 600, finished: true))
+    end
+    framer = Socket2Me::LimitedFramer.new(Protocol::WebSocket::Framer.new(io), 1000)
+    framer.read_frame
+    read_so_far = io.pos
+    assert_raises(Refused) { framer.read_frame }
+    assert_operator io.pos - read_so_far, :<, 20
   end
 
   # The decoy: separate messages are counted separately.
@@ -76,8 +93,8 @@ class LimitedFramerTest < Minitest::Test
     3.times { framer.read_frame }
   end
 
-  # The frames that froze the server: a message that never finishes, kept alive
-  # with empty pieces that carry no bytes for the size limit to count.
+  # A message that never finishes, kept alive with empty pieces that carry no
+  # bytes for the size limit to count.
   def test_empty_fragments_are_refused
     framer = framer_with(100) do |f|
       f.write_frame(text("x", finished: false))
@@ -105,7 +122,7 @@ class LimitedFramerTest < Minitest::Test
   end
 
   def test_strict_refuses_pings_and_pongs
-    [ ping("x"), pong("") ].each do |frame|
+    [ping("x"), pong("")].each do |frame|
       framer = framer_with(100, strict: true) { |f| f.write_frame(frame) }
       assert_raises(Refused, frame.class.name) { framer.read_frame }
     end
@@ -124,22 +141,46 @@ class LimitedFramerTest < Minitest::Test
 
   # --- rate -------------------------------------------------------------------
 
-  # With the clock standing still nothing is refilled: the burst is all there is.
-  def test_frames_beyond_the_burst_are_refused
+  # With the clock standing still nothing is refilled: the burst is all there
+  # is, and the next frame waits for one frame’s worth of time instead of
+  # being refused.
+  def test_frames_beyond_the_burst_wait_for_the_allowance
     burst = Socket2Me::LimitedFramer::FRAME_BURST
-    framer = framer_with(100, clock: -> { 0.0 }) { |f| (burst + 1).times { f.write_frame(pong("")) } }
+    clock = FakeClock.new
+    framer = framer_with(100, clock: clock, pause: clock.method(:pause)) do |f|
+      (burst + 2).times { f.write_frame(pong("")) }
+    end
     burst.times { framer.read_frame }
-    assert_raises(Refused) { framer.read_frame }
+    assert_empty clock.pauses
+    2.times { framer.read_frame }
+    assert_equal 2, clock.pauses.length
+    clock.pauses.each { |seconds| assert_in_delta 1.0 / Socket2Me::LimitedFramer::FRAME_RATE, seconds }
   end
 
   def test_the_allowance_refills_with_time
     burst = Socket2Me::LimitedFramer::FRAME_BURST
-    now = 0.0
-    framer = framer_with(100, clock: -> { now }) { |f| (burst + 10).times { f.write_frame(pong("")) } }
+    clock = FakeClock.new
+    framer = framer_with(100, clock: clock, pause: clock.method(:pause)) do |f|
+      (burst + 11).times { f.write_frame(pong("")) }
+    end
     burst.times { framer.read_frame }
-    now += 10.0 / Socket2Me::LimitedFramer::FRAME_RATE
+    clock.now += 10.0 / Socket2Me::LimitedFramer::FRAME_RATE
     10.times { framer.read_frame }
+    assert_empty clock.pauses
+    framer.read_frame
+    assert_equal 1, clock.pauses.length
+  end
+
+  # Before login a flood is not waited out: the peer is hung up on.
+  def test_strict_refuses_frames_beyond_the_burst
+    burst = Socket2Me::LimitedFramer::FRAME_BURST
+    clock = FakeClock.new
+    framer = framer_with(100, strict: true, clock: clock, pause: clock.method(:pause)) do |f|
+      (burst + 1).times { f.write_frame(close_frame) }
+    end
+    burst.times { framer.read_frame }
     assert_raises(Refused) { framer.read_frame }
+    assert_empty clock.pauses
   end
 
   # The read loop must give other fibers a turn even while frames keep coming.
@@ -148,14 +189,40 @@ class LimitedFramerTest < Minitest::Test
     framer = framer_with(100) { |f| count.times { f.write_frame(pong("")) } }
     turns = 0
     Sync do |task|
-      other = task.async { loop { turns += 1; task.yield } }
+      other = task.async do
+        loop do
+          turns += 1
+          task.yield
+        end
+      end
       count.times { framer.read_frame }
-      other.stop
+      other.cancel
     end
     assert_operator turns, :>=, 3
   end
 
   private
+
+  # A clock that only moves when told to. `pause` records how long it was
+  # asked to wait and moves the clock on by that much.
+  class FakeClock
+    attr_accessor :now
+    attr_reader :pauses
+
+    def initialize
+      @now = 0.0
+      @pauses = []
+    end
+
+    def call
+      @now
+    end
+
+    def pause(seconds)
+      @pauses << seconds
+      @now += seconds
+    end
+  end
 
   def wire
     io = StringIO.new(String.new(encoding: Encoding::BINARY))
@@ -164,8 +231,8 @@ class LimitedFramerTest < Minitest::Test
     io
   end
 
-  def framer_with(limit, **options, &)
-    Socket2Me::LimitedFramer.new(Protocol::WebSocket::Framer.new(wire(&)), limit, **options)
+  def framer_with(limit, **, &)
+    Socket2Me::LimitedFramer.new(Protocol::WebSocket::Framer.new(wire(&)), limit, **)
   end
 
   def text(payload, finished: true)

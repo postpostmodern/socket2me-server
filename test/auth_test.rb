@@ -2,7 +2,7 @@
 
 require "test_helper"
 require "tempfile"
-require "middleware/auth"
+require "auth"
 
 class AuthTest < Minitest::Test
   FIXTURE = File.expand_path("fixtures/server.yml", __dir__)
@@ -27,8 +27,7 @@ class AuthTest < Minitest::Test
     refute Socket2Me::Auth.verify_token("jason", "nope")
   end
 
-  # The bug this closes: an unconfigured username with no token used to compare
-  # nil == nil and authenticate.
+  # An unknown user has no token, and a missing token must not match it.
   def test_unknown_user_with_nil_token_is_rejected
     refute Socket2Me::Auth.verify_token("ghost", nil)
   end
@@ -89,8 +88,8 @@ class AuthTest < Minitest::Test
   end
 
   def test_empty_or_malformed_users_file_raises
-    [ "", "users:\n", "users: []\n", "- just\n- a list\n" ].each do |content|
-      Tempfile.create([ "server", ".yml" ]) do |file|
+    ["", "users:\n", "users: []\n", "- just\n- a list\n"].each do |content|
+      Tempfile.create(["server", ".yml"]) do |file|
         file.write(content)
         file.flush
         assert_raises(ArgumentError, content.inspect) { Socket2Me::Auth.load_users(file.path) }

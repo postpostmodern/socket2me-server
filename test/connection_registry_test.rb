@@ -34,7 +34,7 @@ class ConnectionRegistryTest < Minitest::Test
     assert_same new, @registry.get("k7x2pq9wz3ma")
   end
 
-  # Identity, not equality: an equal-looking object is not the registration.
+  # Identity, not equality: an equal-looking object is not the registered tunnel.
   def test_deregister_compares_by_identity
     tunnel = { outbound: :queue }
     @registry.register("k7x2pq9wz3ma", tunnel)

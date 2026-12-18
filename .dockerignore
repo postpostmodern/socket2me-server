@@ -14,9 +14,8 @@
 # must never ride along in the image.
 /config/server.yml
 
-# Kamal files. Without this, .kamal/secrets ships inside the image — harmless in
-# itself (every value is a deploy-time shell lookup) but it discloses the
-# 1Password account UUID and item name to anyone who pulls it.
+# Kamal files: deploy configuration the running app never reads, and .kamal/env,
+# which names the deploy host and the 1Password item.
 /config/deploy*.yml
 /.kamal
 
@@ -32,8 +31,7 @@
 /test
 /docs
 /Rakefile
-/tmp/*
-!/tmp/.keep
+/tmp
 
 # Docker-related files
 /.dockerignore

@@ -4,14 +4,14 @@
   missing value must fail loudly rather than quietly deploying somewhere
   unintended. See .kamal/env.example.
 
-  Kamal always evaluates this from the project root, which is what the relative
-  paths below rely on.
+  Kamal is run from the project root (it looks for config/deploy.yml there),
+  which is what the relative paths below rely on.
 %>
 <% require "dotenv"; Dotenv.load(".kamal/env") %>
 <% require File.expand_path("lib/roster") %>
 
 # Namespaces containers, labels, and the deploy lock. This host also runs
-# exquisiteapp and apple_music_mcp; the name must stay distinct from both.
+# other apps; the name must stay distinct from theirs.
 service: socket2me
 
 # Kamal prefixes registry.server, giving ghcr.io/<user>/socket2me.
@@ -21,12 +21,15 @@ image: <%= ENV.fetch("REGISTRY_USER").downcase %>/socket2me
 # The host is shared, so the container is fenced in rather than given the run
 # of the machine. Each option is a `docker run` flag.
 #
-# - memory / memory-swap: a ceiling of 512MB with no swap on top. Idle, the app
-#   uses about 55MB; what grows it is request and response bodies in flight
-#   (see the S2M_MAX_* settings in app.rb). Past the ceiling the kernel kills
-#   this container and Docker restarts it — every tunnel reconnects — instead
-#   of the host running short and taking the neighbours down with it.
-# - pids-limit: a ceiling on processes and threads. The app is one process.
+# - memory / memory-swap: a ceiling of 512MB with no swap on top. The app keeps
+#   the bodies it holds under S2M_MAX_HELD_BYTES, and the ceiling is sized to
+#   that budget; change them together. Past the ceiling the kernel kills the
+#   worker process and Falcon starts another; the container keeps running. See
+#   “Memory” in docs/deployment.md.
+# - cpu-shares: under contention this container gets half the CPU weight of a
+#   container with the default; when the host is idle it costs nothing.
+# - pids-limit: a ceiling on processes and threads. The app runs as two
+#   processes: Falcon’s supervisor and the worker it starts.
 # - cap-drop / no-new-privileges: no Linux capabilities, and no way to gain any.
 #   It runs as uid 1000 and needs none.
 # - read-only: the filesystem cannot be written, so nothing can be dropped into
@@ -39,6 +42,7 @@ servers:
     options:
       memory: 512m
       memory-swap: 512m
+      cpu-shares: 512
       pids-limit: 256
       cap-drop: ALL
       security-opt: no-new-privileges
@@ -46,16 +50,12 @@ servers:
       tmpfs: "/tmp:rw,noexec,nosuid,size=16m"
 
 # kamal-proxy is SHARED with the other apps on this host and routes by Host.
+# Never `kamal proxy reboot` as part of a deploy (see “The shared proxy” in
+# docs/deployment.md).
 #
-# One host per tunnel user, derived from config/users.yml — the same roster the
-# app verifies its tokens against, so the two cannot drift. kamal-proxy issues a
-# separate Let's Encrypt cert per hostname and renews them itself; the host
-# list is also its ACME whitelist, so an unlisted subdomain gets neither a cert
-# nor a route. Adding a user: bin/new-user → commit users.yml → add the token to
-# S2M_USERS in 1Password → deploy.
-#
-# Never run `kamal proxy reboot` here as part of a deploy: it stops and replaces
-# the one proxy container, which interrupts every app on the box.
+# One host per tunnel user, from config/users.yml, the roster the app checks
+# its tokens against. kamal-proxy gets and renews a Let’s Encrypt certificate
+# for each host listed, and routes only those.
 proxy:
   ssl: true
   hosts:
@@ -64,19 +64,26 @@ proxy:
 <% end %>
   # The app waits up to 30s for the tunnel client to answer. The proxy must
   # wait longer than the app, or it answers with an error of its own first and
-  # the app's 504 is never seen.
+  # the app’s 504 is never seen.
   response_timeout: 60
-  # The same limit as S2M_MAX_BODY (10MB), so an oversized upload is turned
-  # away at the proxy and never reaches the app.
+  # The proxy reads each request body in full before it passes the request on
+  # (Kamal turns request buffering on unless `requests: false` is set here).
+  # The app relies on that: it claims room for a body before reading it, so a
+  # caller who sent a body slowly, straight to the app, would hold that room
+  # for as long as they liked. Never set `requests: false`.
+  #
+  # max_request_body is the same limit as S2M_MAX_BODY (10MB), so an oversized
+  # upload is turned away at the proxy and never reaches the app. Keep the two
+  # equal.
   buffering:
     max_request_body: 10485760
+  # forward_headers is left off (the default with ssl: true), and must stay
+  # off: the app takes the caller’s address from the last X-Forwarded-For
+  # entry, which with it off is written by the proxy, not passed on from the
+  # caller.
 
-# GitHub Container Registry rather than Docker Hub, whose free plan allows a
-# single private repository. New ghcr.io packages are private by default;
-# confirm that after the first push. The token is a GitHub personal access
-# token (classic) with the `write:packages` scope and nothing else: Kamal logs
-# in to the registry with it on the deploy host, so it should be able to do no
-# more than push and pull images. See docs/deployment.md.
+# The token is a classic GitHub token with only `write:packages`, because Kamal
+# leaves it logged in on the shared host; see “Registry” in docs/deployment.md.
 registry:
   server: ghcr.io
   username: <%= ENV.fetch("REGISTRY_USER") %>
@@ -89,9 +96,8 @@ env:
     # that can be written.
     HOME: /tmp
   secret:
-    # "user:token,user:token" — the token half of the roster. Its keys must equal
-    # config/users.yml exactly or the app refuses to serve and the deploy fails
-    # its healthcheck.
+    # user:token,user:token, for exactly the users in config/users.yml; see
+    # “Users and tokens” in docs/deployment.md.
     - S2M_USERS
 
 aliases:

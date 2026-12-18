@@ -1,84 +1,69 @@
-# Socket2Me
+# Socket2Me server
 
 A simple Ruby-based HTTPS-to-local tunnel using a Rack WebSocket server and a Ruby client.
 
 > [!WARNING]
-> This is a nacent experiment. There may be security issues. Use at your own risk.
+> This is a nascent experiment. There may be security issues. Use at your own risk.
 
-## Server
+A request for `https://<username>.<domain>/…` reaches this server, which relays it over a
+WebSocket to that user’s [client](https://github.com/postpostmodern/socket2me) on their own
+machine. The client forwards it to a local app and sends the response back the same way.
 
-A single [Falcon](https://github.com/socketry/falcon) reactor process in a
-container, deployed with [Kamal](https://kamal-deploy.org) behind the shared
-kamal-proxy, which terminates TLS with one Let's Encrypt cert per user
-subdomain. There is no nginx and no certbot. See `docs/deployment.md`.
+- Routing is by the `Host` header: the username is the first label of a host with at least
+  three. `/up` (the health check) and `/ws` (where clients connect) are answered by the
+  server on every subdomain and never forwarded. In production kamal-proxy also answers
+  `/.well-known/acme-challenge/` itself, for its certificates.
+- One process, one thread: `falcon serve --count 1`, never `--threaded` or `--hybrid`. Who is
+  connected is kept in memory with no locks (see the note at the top of `Socket2Me::App`).
+- What travels over the WebSocket is defined in `lib/wire.rb`, which also carries the
+  protocol version. The client has an identical copy.
 
-- Usernames live in `config/users.yml` (committed, opaque handles — they are
-  public via Certificate Transparency); tokens arrive as the `S2M_USERS` secret.
-  The app refuses to serve if the two disagree (the deploy fails its
-  healthcheck). Mint a user with `bin/new-user`.
-- Routing is by the `Host` header only. The server answers `/up` (the proxy’s
-  health check) and `/ws` (where clients connect) itself on every subdomain;
-  those two paths are reserved and never forwarded to a tunnel.
-- One process, one thread: `falcon serve --count 1`, never `--threaded` or
-  `--hybrid`. Who is connected is kept in memory with no locks.
-- The container runs with a memory limit, no capabilities and a read-only
-  filesystem, because the host is shared (`config/deploy.yml`).
+Production runs in a container behind kamal-proxy, deployed with Kamal: see
+[`docs/deployment.md`](docs/deployment.md).
 
-Deploy:
+## Running it locally
 
-```bash
-bin/check-roster     # roster valid and deploy.yml hosts match (tokens too, if S2M_USERS is set)
-bin/kamal deploy
-```
-
-Local development, without Kamal (tokens from the gitignored `config/server.yml`):
+Needs Ruby 4.0 and Bundler.
 
 ```bash
+bundle install
+cp config/server.example.yml config/server.yml   # username → token, gitignored
 bundle exec falcon serve --bind http://127.0.0.1:5050 --count 1
 ```
 
-Checks:
+Point a client at it with `server: lvh.me:5050` and `insecure: true` in its
+`config/client.yml`, using the username and token from `config/server.yml`. `lvh.me` and
+every name under it resolve to `127.0.0.1`, which gives the three-label host the server
+routes by. Then:
+
+```bash
+curl http://k7x2pq9wz3ma.lvh.me:5050/your/path
+```
+
+## Checks
 
 ```bash
 bundle exec rake test                     # unit tests against the Rack app
-bin/smoke                                 # boots a real server and tunnel and checks them over the wire
-bin/smoke-image                           # builds the production image and checks it as production runs it
+bin/smoke                                 # a real server and tunnel, checked over the wire
+bin/smoke-image                           # the production image, run as production runs it (needs Docker)
+bundle exec rubocop                       # lint
 bundle exec bundler-audit check --update  # known vulnerabilities in the gems
 ```
 
-CI runs all four on every pull request. Dependabot opens pull requests for new
-Ruby 4.0.x images and for gem updates; see “Staying current” in
-`docs/deployment.md`.
+CI runs all five on every pull request, and checks that `lib/wire.rb`, `lib/limited_framer.rb`
+and `.rubocop.yml` are the same as the client’s.
 
-## Client
+## What a caller can get from the server itself
 
-The socket2me client can be found at https://github.com/postpostmodern/socket2me
+| Status | When |
+|---|---|
+| 503 | No client is connected for that username. |
+| 503, `retry-after: 1` | The tunnel is busy: no room for the request within `S2M_QUEUE_SECONDS`, or no room to hold its response. |
+| 504 | The client did not answer within 30 seconds. |
+| 502 | The client disconnected with the request in flight, or its answer was not a valid response. |
+| 413 | The request body is larger than `S2M_MAX_BODY`. |
+| 431 | The request’s path and headers are too large to send to the client. |
+| 400 | An upgrade request for anything but `/ws`. |
 
-- Configure `config/client.yml` with your username, key, server, and local target.
-
-Run:
-
-```bash
-./socket2me
-```
-
-## Flow
-
-- kamal-proxy terminates TLS and passes `https://{username}.socket2me.dev/*` to the server.
-- Server relays the HTTP request over WebSocket to the client, along with the
-  caller’s address.
-- Client forwards to local server and returns the response.
-
-Each message between server and client is a small piece of JSON, followed by
-the body as raw bytes when there is one. `lib/wire.rb` describes the format and
-carries its version number; the server refuses a client that speaks another
-version.
-
-## Notes
-
-- Auth via shared token on WebSocket `ready` message.
-- 503 if no client connected, or if that client already has too many requests
-  unanswered. 504 on client timeout. 502 if the client’s answer is not a valid
-  response.
-- Max request body: 10MB (override `S2M_MAX_BODY`). The other limits are
-  listed under “Operations” in `docs/deployment.md`.
+The limits behind these are listed under “Operations” in `docs/deployment.md`. Responses the
+client produces (403 for a path it does not allow, among others) are in its README.

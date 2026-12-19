@@ -1,4 +1,3 @@
 [tools]
-# The Ruby production runs: the version on the FROM line of the Dockerfile.
-# CI fails when the two differ, so change this in the same pull request.
+# The same version as the Dockerfile’s FROM line; CI checks.
 ruby = "4.0.10"

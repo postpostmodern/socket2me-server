@@ -231,9 +231,8 @@ and its user has to restart it once server and client agree again.
 ## Staying current
 
 Production runs the Ruby on the `FROM` line of the `Dockerfile`; nothing else decides it.
-`mise.toml` pins the same version for work on this machine, and CI fails when the two differ.
-Dependabot changes only the `Dockerfile`, so its Ruby pull request stays red until a commit on
-its branch changes `mise.toml` to match.
+CI fails unless `mise.toml` names the same version, so a Dependabot Ruby pull request needs
+`mise.toml` changed on its branch.
 
 - **Dependabot** (`.github/dependabot.yml`) opens a pull request for each new Ruby 4.0.x image
   (daily), for gem updates (weekly, grouped), and for the actions CI uses (weekly). A new

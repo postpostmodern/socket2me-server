@@ -1,4 +1,4 @@
 [tools]
-# The newest 4.0.x installed on this machine. Production runs the exact version
-# named in the Dockerfile, which Dependabot keeps current.
-ruby = "4.0"
+# The Ruby production runs: the version on the FROM line of the Dockerfile.
+# CI fails when the two differ, so change this in the same pull request.
+ruby = "4.0.10"

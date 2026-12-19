@@ -23,6 +23,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Dependabot can change the Dockerfile but not mise.toml, so a pull
+      # request that changes one has to change the other.
+      - name: mise.toml pins the Ruby the Dockerfile builds from
+        run: |
+          image=$(sed -n 's/^FROM .*ruby:\([0-9][0-9.]*\).*/\1/p' Dockerfile | head -n 1)
+          pinned=$(sed -n 's/^ruby = "\(.*\)"$/\1/p' mise.toml)
+          echo "Dockerfile: ${image:-none}, mise.toml: ${pinned:-none}"
+          test -n "$image" && test "$image" = "$pinned"
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "4.0"

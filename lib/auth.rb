@@ -5,21 +5,37 @@ require "openssl"
 require "digest"
 
 module Socket2Me
+  # The users who may open a tunnel and their tokens, loaded at boot, and the
+  # check of a login against them.
   module Auth
     module_function
+
+    DEFAULT_PATH = File.expand_path("../config/server.yml", __dir__)
 
     # Token source, in precedence order:
     #   1. S2M_USERS env — "user:token,user:token" — how Kamal injects the secret.
     #   2. config/server.yml — local development only.
-    def load_users(config_path = File.expand_path("../../config/server.yml", __dir__))
-      env = ENV["S2M_USERS"]
-      @users =
-        if env && !env.strip.empty?
-          parse_env(env)
-        else
-          data = YAML.load_file(config_path)
-          (data["users"] || {}).transform_keys(&:to_s).transform_values(&:to_s)
-        end
+    #
+    # Raises if neither yields at least one user. The app calls this at boot, so
+    # a missing or empty config stops the server from starting instead of
+    # surfacing later as a failed login.
+    def load_users(config_path = ENV.fetch("S2M_USERS_PATH", DEFAULT_PATH))
+      @users = from_env? ? parse_env(ENV.fetch("S2M_USERS")) : parse_file(config_path)
+      raise ArgumentError, "no users configured: set S2M_USERS or add users to #{config_path}" if @users.empty?
+
+      @users
+    end
+
+    def from_env?
+      !ENV["S2M_USERS"].to_s.strip.empty?
+    end
+
+    def parse_file(path)
+      data = File.exist?(path) ? YAML.load_file(path) : nil
+      users = data.is_a?(Hash) ? data["users"] : nil
+      return {} unless users.is_a?(Hash)
+
+      users.transform_keys(&:to_s).transform_values(&:to_s)
     end
 
     def parse_env(str)
@@ -45,10 +61,6 @@ module Socket2Me
       @users = nil
     end
 
-    def valid_user?(username)
-      users.key?(username)
-    end
-
     # Fail fast on roster drift: the deployed token set must equal the committed
     # roster exactly. A roster user with no token would be refused at login; a
     # token for a user not in the roster is a credential for a subdomain that
@@ -70,9 +82,8 @@ module Socket2Me
 
     def verify_token(username, token)
       expected = users[username]
-      # Reject unknown users and missing/empty tokens outright. Without this a
-      # request for an unconfigured username with no token would compare
-      # nil == nil and authenticate successfully.
+      # Unknown users and missing or empty tokens are refused here: compared as
+      # strings below, an unknown user’s token (nil) would match an empty one.
       return false if expected.nil?
       return false if token.nil? || token.to_s.empty?
 
@@ -82,10 +93,10 @@ module Socket2Me
     # Constant-time comparison that does not leak length. Both sides are hashed
     # to a fixed 32 bytes first so fixed_length_secure_compare never raises on
     # differing lengths (which would itself be a timing/length side channel).
-    def secure_equal?(a, b)
+    def secure_equal?(left, right)
       OpenSSL.fixed_length_secure_compare(
-        Digest::SHA256.digest(a),
-        Digest::SHA256.digest(b),
+        Digest::SHA256.digest(left),
+        Digest::SHA256.digest(right)
       )
     end
   end

@@ -1,21 +1,26 @@
 # syntax=docker/dockerfile:1
 # check=error=true
 
-# Production image, deployed with Kamal. Build and run by hand with:
-#   docker build -t socket2me .
-#   docker run -d -p 80:80 -e S2M_USERS=user:token --name socket2me socket2me
+# Production image, deployed with Kamal. bin/smoke-image builds it and runs it
+# the way production does.
 
-# Make sure RUBY_VERSION matches the Ruby version in .ruby-version
-ARG RUBY_VERSION=4.0.6
-FROM docker.io/library/ruby:$RUBY_VERSION-slim AS base
+# The Ruby version is written out here, not passed in as a build argument, so
+# that Dependabot can see it and open a pull request for each new 4.0.x release
+# (.github/dependabot.yml). This line is what production runs.
+FROM docker.io/library/ruby:4.0.10-slim AS base
 
 WORKDIR /app
 
-# jemalloc: glibc's allocator fragments under long-running Ruby processes and
-# this one runs for weeks between deploys; preloading meaningfully lowers
-# steady-state RSS.
+# jemalloc, preloaded (LD_PRELOAD below) in place of glibc’s malloc for this
+# long-running process. How it compares with glibc’s has not been measured.
+#
+# MALLOC_CONF (below) sets jemalloc’s two decay times for freed pages to zero.
+# It is there for the measured effect: in a local container under the
+# deploy.yml limits, with the budget full, refused bodies streaming in and 64
+# connections waiting to log in, the peak was 352–365MB with it and 423–481MB
+# without (the budget then 96MB). What it costs in CPU has not been measured.
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y curl libjemalloc2 && \
+    apt-get install --no-install-recommends -y libjemalloc2 && \
     ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
@@ -23,15 +28,16 @@ ENV RACK_ENV="production" \
     BUNDLE_DEPLOYMENT="1" \
     BUNDLE_PATH="/usr/local/bundle" \
     BUNDLE_WITHOUT="development:test" \
-    LD_PRELOAD="/usr/local/lib/libjemalloc.so"
+    LD_PRELOAD="/usr/local/lib/libjemalloc.so" \
+    MALLOC_CONF="dirty_decay_ms:0,muzzy_decay_ms:0"
 
 # Throw-away build stage to keep native-extension toolchains out of the final image
 FROM base AS build
 
-# io-event and the openssl gem compile native extensions; libssl-dev is for the
-# latter and libyaml-dev for psych.
+# io-event, json, bigdecimal and openssl compile native extensions; libssl-dev
+# is for openssl.
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y build-essential git libssl-dev libyaml-dev pkg-config && \
+    apt-get install --no-install-recommends -y build-essential libssl-dev && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
 COPY Gemfile Gemfile.lock ./
@@ -43,23 +49,29 @@ COPY . .
 # Final stage for app image
 FROM base
 
-# ghcr.io reads this label on push: it surfaces the package on the repo page and
-# lets package permissions inherit from the repo rather than being managed apart.
+# Links the ghcr.io package to this repository, so that the package takes its
+# access permissions from the repository (not its visibility: a new package is
+# private).
 LABEL org.opencontainers.image.source="https://github.com/postpostmodern/socket2me-server"
 
-# Run as a non-root user that owns only the runtime files
+# Run as a non-root user. The code and the gems stay owned by root, so the app
+# can read them and cannot change them. (In production the whole filesystem is
+# read-only as well; see config/deploy.yml.)
 RUN groupadd --system --gid 1000 app && \
     useradd app --uid 1000 --gid 1000 --create-home --shell /bin/bash
+
+COPY --from=build "${BUNDLE_PATH}" "${BUNDLE_PATH}"
+COPY --from=build /app /app
+
+# The official Ruby image leaves the gem directory writable by everyone, so
+# that any user can `gem install` into it. Nothing should here.
+RUN chmod -R go-w "${BUNDLE_PATH}"
+
 USER 1000:1000
 
-COPY --chown=app:app --from=build "${BUNDLE_PATH}" "${BUNDLE_PATH}"
-COPY --chown=app:app --from=build /app /app
-
-# One reactor process on port 80 — Kamal's default app_port, so deploy.yml needs
-# no override, and the same port the other apps on this host use (they bind it
-# as uid 1000 too). 0.0.0.0 here is the container's own network namespace: the
-# port is never published on the host and only kamal-proxy reaches it, which is
-# the container equivalent of the old loopback bind. --count 1 keeps the
-# in-memory connection registry correct.
+# One worker process with one reactor, on port 80, Kamal’s default app_port.
+# The port is not published on the host: only kamal-proxy and containers on the
+# same Docker network reach it. --count 1 keeps the in-memory registry correct
+# (see Socket2Me::App).
 EXPOSE 80
 CMD ["bundle", "exec", "falcon", "serve", "--bind", "http://0.0.0.0:80", "--count", "1"]

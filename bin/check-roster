@@ -2,16 +2,23 @@
 # frozen_string_literal: true
 
 # Catches roster drift before a deploy does. Run from the project root with
-# .kamal/env present (it renders config/deploy.yml the way Kamal does).
+# .kamal/env present: config/deploy.yml loads it when rendered.
 #
 # What this checks that `kamal config` does not:
 #   - config/users.yml usernames are opaque (a-z0-9, 8–32 chars) and unique
-#   - the roster is non-empty — an empty hosts list fails Kamal's SSL validation
-#     with a message that never mentions users.yml
+#   - the roster is non-empty — with no users, config/deploy.yml renders no
+#     proxy hosts and every kamal command fails with "proxy/hosts: should be an
+#     array", which never mentions users.yml
 #   - config/deploy.yml, rendered through ERB, yields exactly one proxy host per
 #     roster user and nothing else
-#   - if S2M_USERS is in the environment (e.g. under `op run`), its keys equal
-#     the roster exactly, which is the same check the app performs at boot
+#   - if S2M_USERS is in the environment, its keys equal the roster exactly,
+#     which is the same check the app performs at boot. Without it the tokens
+#     are NOT checked, and the output says so.
+#   - config/users.yml is committed as it is. Kamal builds the image from a
+#     clone of the last commit but renders the proxy hosts from this working
+#     copy, so an uncommitted roster passes here and fails the boot check only
+#     after a whole build and push. It warns rather than stops, so the check
+#     can still be run while editing.
 
 require "bundler/setup"
 require "yaml"
@@ -20,7 +27,7 @@ require "erb"
 Dir.chdir(File.expand_path("..", __dir__))
 
 require_relative "../lib/roster"
-require_relative "../lib/middleware/auth"
+require_relative "../lib/auth"
 
 names =
   begin
@@ -37,7 +44,11 @@ proxy_hosts = Array(YAML.safe_load(rendered).dig("proxy", "hosts")).sort
 expected = Socket2Me::Roster.hosts(ENV.fetch("DEPLOY_DOMAIN")).sort
 
 unless proxy_hosts == expected
-  abort "config/deploy.yml proxy.hosts do not match the roster\n  rendered: #{proxy_hosts.inspect}\n  expected: #{expected.inspect}"
+  abort <<~MESSAGE
+    config/deploy.yml proxy.hosts do not match the roster
+      rendered: #{proxy_hosts.inspect}
+      expected: #{expected.inspect}
+  MESSAGE
 end
 
 if ENV["S2M_USERS"]
@@ -49,7 +60,12 @@ if ENV["S2M_USERS"]
   end
   token_note = "S2M_USERS matches"
 else
-  token_note = "S2M_USERS not set, token check skipped"
+  token_note = "tokens NOT checked (S2M_USERS is not in the environment)"
+end
+
+unless system("git", "diff", "--quiet", "HEAD", "--", "config/users.yml")
+  warn "WARNING: config/users.yml differs from the last commit, and Kamal builds the image from the " \
+       "last commit. Commit it before deploying."
 end
 
 puts "roster ok: #{names.length} user(s); deploy.yml hosts match; #{token_note}"

@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 require "test_helper"
-require "middleware/auth"
+require "tempfile"
+require "auth"
 
 class AuthTest < Minitest::Test
   FIXTURE = File.expand_path("fixtures/server.yml", __dir__)
@@ -26,8 +27,7 @@ class AuthTest < Minitest::Test
     refute Socket2Me::Auth.verify_token("jason", "nope")
   end
 
-  # The bug this closes: an unconfigured username with no token used to compare
-  # nil == nil and authenticate.
+  # An unknown user has no token, and a missing token must not match it.
   def test_unknown_user_with_nil_token_is_rejected
     refute Socket2Me::Auth.verify_token("ghost", nil)
   end
@@ -78,6 +78,37 @@ class AuthTest < Minitest::Test
     ENV["S2M_USERS"] = "k7x2pq9wz3ma:a,k7x2pq9wz3ma:b"
     Socket2Me::Auth.reset!
     assert_raises(ArgumentError) { Socket2Me::Auth.users }
+  end
+
+  # --- nothing configured (the app loads users at boot, so these stop it) ---
+
+  def test_missing_users_file_raises
+    err = assert_raises(ArgumentError) { Socket2Me::Auth.load_users("/nonexistent/server.yml") }
+    assert_match(/no users configured/, err.message)
+  end
+
+  def test_empty_or_malformed_users_file_raises
+    ["", "users:\n", "users: []\n", "- just\n- a list\n"].each do |content|
+      Tempfile.create(["server", ".yml"]) do |file|
+        file.write(content)
+        file.flush
+        assert_raises(ArgumentError, content.inspect) { Socket2Me::Auth.load_users(file.path) }
+      end
+    end
+  end
+
+  def test_env_with_no_entries_raises
+    ENV["S2M_USERS"] = " , "
+    Socket2Me::Auth.reset!
+    assert_raises(ArgumentError) { Socket2Me::Auth.users }
+  end
+
+  def test_blank_env_falls_back_to_the_file
+    ENV["S2M_USERS"] = "  "
+    Socket2Me::Auth.reset!
+    refute Socket2Me::Auth.from_env?
+    Socket2Me::Auth.load_users(FIXTURE)
+    assert Socket2Me::Auth.verify_token("jason", "supersecretkey")
   end
 
   # --- roster drift (the boot-time check) ---

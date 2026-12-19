@@ -13,7 +13,7 @@ class RosterTest < Minitest::Test
 
   def test_builds_hosts_from_domain
     assert_equal %w[k7x2pq9wz3ma.socket2me.dev m4q9zt2rv8nb.socket2me.dev],
-      Socket2Me::Roster.hosts("socket2me.dev", FIXTURE)
+                 Socket2Me::Roster.hosts("socket2me.dev", FIXTURE)
   end
 
   def test_rejects_non_opaque_names

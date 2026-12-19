@@ -1,0 +1,86 @@
+# Runs on every pull request, Dependabot's included, so that an update to Ruby
+# or to a gem is tested before anyone is asked to merge it.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Once a week even when nothing has changed: advisories are published against
+  # versions already in use.
+  schedule:
+    - cron: "17 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: mise.toml pins the Ruby the Dockerfile builds from
+        run: |
+          image=$(sed -n 's/^FROM .*ruby:\([0-9][0-9.]*\).*/\1/p' Dockerfile | head -n 1)
+          pinned=$(sed -n 's/^ruby = "\(.*\)"$/\1/p' mise.toml)
+          echo "Dockerfile: ${image:-none}, mise.toml: ${pinned:-none}"
+          test -n "$image" && test "$image" = "$pinned"
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Unit tests
+        run: bundle exec rake test
+      - name: A real server and tunnel over real sockets
+        run: bin/smoke
+      - name: Lint
+        run: bundle exec rubocop
+      - name: Known vulnerabilities in the gems
+        run: bundle exec bundler-audit check --update
+
+  image:
+    name: Production image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      # Builds the image from the Dockerfile (so with the Ruby it names), starts
+      # it with the restrictions in config/deploy.yml and runs bin/smoke against it.
+      - name: Build the image and check it under production restrictions
+        run: bin/smoke-image
+
+  shared-files:
+    name: Files shared with the client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A change to the protocol is made in both repositories on branches with
+      # the same name, so compare with the client’s branch of that name when
+      # there is one, and its main branch otherwise.
+      - name: Fetch the client
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          client=https://github.com/postpostmodern/socket2me
+          git clone --depth 1 --branch "$BRANCH" "$client" ../socket2me ||
+            git clone --depth 1 "$client" ../socket2me
+      - name: The shared files are the same in both repositories
+        run: |
+          status=0
+          for file in lib/wire.rb lib/limited_framer.rb .rubocop.yml test/wire_test.rb test/limited_framer_test.rb; do
+            diff -u "../socket2me/$file" "$file" || status=1
+          done
+          exit "$status"
